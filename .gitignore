@@ -1,0 +1,25 @@
+# Binaries and build outputs
+cloudflare-telemetry
+cloudflare-telemetry.exe
+/bin/
+/dist/
+
+# Test and coverage artifacts
+*.test
+*.out
+coverage.txt
+
+# Local config and secrets
+config.yaml
+config.yml
+.env
+.env.*
+!.env.example
+checkpoints.json
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

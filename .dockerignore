@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+.dockerignore
+README.md
+LICENSE
+dashboards/
+examples/
+*.md
+*.test
+*.out
+coverage.txt
+cloudflare-telemetry
+cloudflare-telemetry.exe

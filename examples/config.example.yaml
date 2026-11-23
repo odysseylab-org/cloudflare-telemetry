@@ -1,0 +1,125 @@
+# cloudflare-telemetry example configuration
+#
+# Environment variables in ${VAR} format are automatically expanded at load time.
+# Defaults below are tuned for Cloudflare Free-tier accounts + Zero Trust / Tunnel.
+
+cloudflare:
+  # Scoped Cloudflare API token (see README.md for minimal read-only permissions)
+  api_token: "${CLOUDFLARE_API_TOKEN}"
+
+  # Required for account-level sources: access_requests, audit_logs, tunnel_status
+  account_id: "${CLOUDFLARE_ACCOUNT_ID}"
+
+  # Optional: explicit list of zones to poll.
+  # If omitted, zones accessible to the API token are auto-discovered at startup.
+  zones:
+    - id: "${CLOUDFLARE_ZONE_ID}"
+      name: "example.com"
+
+  # Override only for testing or private proxies
+  # base_url: "https://api.cloudflare.com/client/v4"
+  timeout: 30s
+
+sources:
+  # Zone-level WAF / Firewall events (GraphQL firewallEventsAdaptive — Free+)
+  # Emits: LogEvent (dataset="firewall") + cloudflare_zone_waf_events_total
+  firewall_events:
+    enabled: true
+    interval: 2m
+    initial_lookback: 24h
+    limit: 1000
+
+  # Zone-level HTTP traffic aggregates (GraphQL httpRequestsAdaptiveGroups — Free+)
+  # Queries settled non-overlapping windows [watermark, now - lag].
+  # Emits: cloudflare_zone_requests_total
+  http_groups:
+    enabled: true
+    interval: 2m
+    lag: 2m
+    limit: 1000
+    dimensions:
+      - clientRequestHTTPHost
+      - clientCountryName
+      - edgeResponseStatus
+      - originResponseStatus
+      - securityAction
+
+  # Zero Trust Access authentication logs (REST /accounts/{id}/access/logs/access_requests — Free+)
+  # Emits: LogEvent (dataset="access") + cloudflare_access_requests_total
+  access_requests:
+    enabled: true
+    interval: 2m
+    initial_lookback: 24h
+    limit: 500
+
+  # Account-level Audit Logs (REST /accounts/{id}/audit_logs — Free+)
+  # Emits: LogEvent (dataset="audit") + cloudflare_audit_events_total
+  audit_logs:
+    enabled: true
+    interval: 5m
+    initial_lookback: 24h
+    limit: 200
+
+  # Cloudflare Tunnel health & connector topology (REST /accounts/{id}/cfd_tunnel — Free+)
+  # Emits: cloudflare_tunnel_up, cloudflare_tunnel_connections + LogEvent (dataset="tunnel") on state change
+  tunnel_status:
+    enabled: true
+    interval: 60s
+
+  # Zone-level DNS analytics (GraphQL dnsAnalyticsAdaptiveGroups — Free+)
+  # Emits: cloudflare_zone_dns_queries_total
+  dns_analytics:
+    enabled: false
+    interval: 5m
+    lag: 2m
+
+  # High-resolution 1-minute HTTP rollup (GraphQL httpRequests1mGroups — Pro+ only)
+  # Automatically gated by the startup capabilities probe on Free zones.
+  # Emits: cloudflare_zone_requests_1m_total
+  http_1m:
+    enabled: false
+    interval: 2m
+    lag: 2m
+
+checkpoint:
+  # Supported types:
+  #   memory - in-memory only (resets on restart)
+  #   file   - atomic JSON file persisted on disk
+  #   loki   - stateless resume by querying latest ingested timestamp from Loki
+  type: "file"
+  file_path: "/var/lib/cloudflare-telemetry/checkpoints.json"
+  # When type is "loki":
+  # loki_url: "http://loki:3100"
+  # loki_job: "cloudflare"
+
+sinks:
+  # Prometheus / OpenMetrics scrape endpoint + /healthz
+  prometheus:
+    enabled: true
+    listen_addr: ":9108"
+    path: "/metrics"
+
+  # Native Grafana Loki push sink (/loki/api/v1/push)
+  loki:
+    enabled: false
+    endpoint: "http://loki:3100/loki/api/v1/push"
+    labels:
+      job: "cloudflare"
+    # tenant_id: "" # Optional X-Scope-OrgID header for multi-tenant Loki
+
+  # Standards-compliant OTLP/HTTP JSON exporter (Grafana Alloy, OTel Collector, Elastic, Splunk, Datadog)
+  otlp:
+    enabled: false
+    logs_endpoint: "http://otel-collector:4318/v1/logs"
+    metrics_endpoint: "http://otel-collector:4318/v1/metrics"
+    service_name: "cloudflare-telemetry"
+    headers: {}
+      # Authorization: "Bearer ${OTLP_TOKEN}"
+
+  # Newline-delimited JSON (NDJSON) to stdout for container log collectors
+  stdout:
+    enabled: false
+
+logging:
+  level: "info"   # debug, info, warn, error
+  format: "json"  # json, text

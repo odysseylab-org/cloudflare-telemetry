@@ -1,0 +1,28 @@
+services:
+  cloudflare-telemetry:
+    image: ghcr.io/odysseylab-org/cloudflare-telemetry:latest
+    container_name: cloudflare-telemetry
+    restart: unless-stopped
+    command:
+      - "-config=/etc/cloudflare-telemetry/config.yaml"
+    environment:
+      CLOUDFLARE_API_TOKEN: "${CLOUDFLARE_API_TOKEN}"
+      CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID}"
+      CLOUDFLARE_ZONE_ID: "${CLOUDFLARE_ZONE_ID}"
+      # Optional proxy support (honored by all HTTP sinks & Cloudflare API client):
+      # HTTP_PROXY: "http://proxy:3128"
+      # HTTPS_PROXY: "http://proxy:3128"
+      # NO_PROXY: "localhost,127.0.0.1,loki,prometheus"
+    volumes:
+      - ./config.yaml:/etc/cloudflare-telemetry/config.yaml:ro
+      - cloudflare-telemetry-data:/var/lib/cloudflare-telemetry
+    ports:
+      - "9108:9108"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  cloudflare-telemetry-data:
