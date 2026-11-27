@@ -194,15 +194,16 @@ func TestLokiStore(t *testing.T) {
 		t.Fatalf("expected cached Get not to query Loki, got %d hits", hits.Load())
 	}
 
-	// Empty dataset returns false and caches probed state.
+	// Empty dataset runs progressive lookbacks (24h -> 7d -> 30d = 3 queries), then caches probed state.
 	if _, ok := store.Get(ctx, "access:acc-1"); ok {
 		t.Fatal("expected false for empty Loki dataset")
 	}
 	if _, ok := store.Get(ctx, "access:acc-1"); ok {
 		t.Fatal("expected cached false for empty Loki dataset")
 	}
-	if hits.Load() != 2 {
-		t.Fatalf("expected 2 total Loki queries, got %d", hits.Load())
+	wantHits := int32(1 + len(lokiProgressiveLookbacks))
+	if hits.Load() != wantHits {
+		t.Fatalf("expected %d total Loki queries, got %d", wantHits, hits.Load())
 	}
 
 	// Set updates memory cache and prevents Loki lookup for a new key.
@@ -214,7 +215,7 @@ func TestLokiStore(t *testing.T) {
 	if !ok || !got3.Equal(newer) {
 		t.Fatalf("Get after Set = (%v, %v), want (%v, true)", got3, ok, newer)
 	}
-	if hits.Load() != 2 {
-		t.Fatalf("expected Set to bypass Loki query, got %d hits", hits.Load())
+	if hits.Load() != wantHits {
+		t.Fatalf("expected Set to bypass Loki query, got %d hits (want %d)", hits.Load(), wantHits)
 	}
 }

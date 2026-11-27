@@ -1,6 +1,6 @@
 services:
   cloudflare-telemetry:
-    image: ghcr.io/odysseylab-org/cloudflare-telemetry:latest
+    image: ghcr.io/odysseylab-org/cloudflare-telemetry:v0.1.0
     container_name: cloudflare-telemetry
     restart: unless-stopped
     command:
@@ -17,7 +17,7 @@ services:
       - ./config.yaml:/etc/cloudflare-telemetry/config.yaml:ro
       - cloudflare-telemetry-data:/var/lib/cloudflare-telemetry
     ports:
-      - "9108:9108"
+      - "127.0.0.1:9108:9108"
     read_only: true
     security_opt:
       - no-new-privileges:true

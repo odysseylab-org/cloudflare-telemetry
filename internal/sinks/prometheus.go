@@ -2,6 +2,7 @@ package sinks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -18,9 +19,24 @@ import (
 )
 
 const (
-	metricLastSuccessTS = "cloudflare_telemetry_last_success_timestamp_seconds"
-	metricPollErrors    = "cloudflare_telemetry_poll_errors_total"
+	metricLastSuccessTS  = "cloudflare_telemetry_last_success_timestamp_seconds"
+	metricPollErrors     = "cloudflare_telemetry_poll_errors_total"
+	metricBuildInfo      = "cloudflare_telemetry_info"
+	metricSourceEvents   = "cloudflare_telemetry_source_events_total"
+	metricSinkEvents     = "cloudflare_telemetry_sink_events_total"
+	metricPollDuration   = "cloudflare_telemetry_poll_duration_seconds"
+	metricSeriesDropped  = "cloudflare_telemetry_series_dropped_total"
+
+	defaultMaxSeriesPerFamily = 5000
 )
+
+type sourceHealth struct {
+	lastSuccess time.Time
+	lastError   string
+	inError     bool
+	errorCount  int64
+	successes   int64
+}
 
 type metricSeries struct {
 	labels map[string]string
@@ -40,8 +56,10 @@ type PrometheusSink struct {
 	listenAddr string
 	path       string
 
-	mu       sync.RWMutex
-	families map[string]*metricFamily
+	mu           sync.RWMutex
+	families     map[string]*metricFamily
+	sources      map[string]*sourceHealth
+	sourceGauges map[string]map[string]struct{}
 
 	srvMu sync.Mutex
 	srv   *http.Server
@@ -61,10 +79,39 @@ func NewPrometheusSink(cfg config.PrometheusSinkConfig) *PrometheusSink {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	return &PrometheusSink{
-		listenAddr: listenAddr,
-		path:       path,
-		families:   make(map[string]*metricFamily),
+	s := &PrometheusSink{
+		listenAddr:   listenAddr,
+		path:         path,
+		families:     make(map[string]*metricFamily),
+		sources:      make(map[string]*sourceHealth),
+		sourceGauges: make(map[string]map[string]struct{}),
+	}
+	s.SetBuildInfo("unknown")
+	return s
+}
+
+// SetBuildInfo sets the cloudflare_telemetry_info{version="..."} build info gauge to 1.
+func (s *PrometheusSink) SetBuildInfo(version string) {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		v = "unknown"
+	}
+	labels := map[string]string{"version": v}
+	key := canonicalLabelKey(labels)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fam := s.getOrCreateFamilyLocked(
+		metricBuildInfo,
+		"Build information for cloudflare-telemetry.",
+		model.MetricGauge,
+	)
+	fam.series = map[string]*metricSeries{
+		key: {
+			labels: labels,
+			value:  1,
+		},
 	}
 }
 
@@ -73,7 +120,7 @@ func (s *PrometheusSink) Name() string {
 	return "prometheus"
 }
 
-// WriteMetrics accumulates counter deltas monotonically and overwrites gauge values.
+// WriteMetrics accumulates counter deltas monotonically and replaces gauge series per call.
 func (s *PrometheusSink) WriteMetrics(_ context.Context, samples []model.MetricSample) error {
 	if len(samples) == 0 {
 		return nil
@@ -81,6 +128,32 @@ func (s *PrometheusSink) WriteMetrics(_ context.Context, samples []model.MetricS
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.writeMetricsLocked("", samples)
+	return nil
+}
+
+// WriteSourceMetrics updates metrics for a successful poll from source, clearing
+// stale gauge label sets and any gauge families previously emitted by source
+// that were omitted from samples.
+func (s *PrometheusSink) WriteSourceMetrics(ctx context.Context, source string, samples []model.MetricSample) error {
+	if source == "" {
+		return s.WriteMetrics(ctx, samples)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.writeMetricsLocked(source, samples)
+	return nil
+}
+
+func (s *PrometheusSink) writeMetricsLocked(source string, samples []model.MetricSample) {
+	resetGauges := make(map[string]bool)
+	var currentGauges map[string]struct{}
+	if source != "" {
+		currentGauges = make(map[string]struct{})
+	}
 
 	for _, sample := range samples {
 		if sample.Name == "" || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) {
@@ -91,9 +164,35 @@ func (s *PrometheusSink) WriteMetrics(_ context.Context, samples []model.MetricS
 			mType = model.MetricGauge
 		}
 		fam := s.getOrCreateFamilyLocked(sample.Name, sample.Help, mType)
+		if fam.metricType != model.MetricCounter {
+			if source != "" {
+				currentGauges[fam.name] = struct{}{}
+			}
+			if !resetGauges[fam.name] {
+				fam.series = make(map[string]*metricSeries)
+				resetGauges[fam.name] = true
+			}
+		}
+
 		key := canonicalLabelKey(sample.Labels)
 		ser, ok := fam.series[key]
 		if !ok {
+			if fam.metricType == model.MetricCounter && len(fam.series) >= defaultMaxSeriesPerFamily {
+				dropFam := s.getOrCreateFamilyLocked(
+					metricSeriesDropped,
+					"Total metric samples dropped due to per-family series cardinality cap.",
+					model.MetricCounter,
+				)
+				dropLabels := map[string]string{"family": fam.name}
+				dropKey := canonicalLabelKey(dropLabels)
+				dropSer, ok := dropFam.series[dropKey]
+				if !ok {
+					dropSer = &metricSeries{labels: dropLabels}
+					dropFam.series[dropKey] = dropSer
+				}
+				dropSer.value++
+				continue
+			}
 			ser = &metricSeries{
 				labels: copyLabels(sample.Labels),
 			}
@@ -109,11 +208,36 @@ func (s *PrometheusSink) WriteMetrics(_ context.Context, samples []model.MetricS
 			ser.value = sample.Value
 		}
 	}
-	return nil
+
+	if source != "" {
+		for name := range s.sourceGauges[source] {
+			if _, ok := currentGauges[name]; ok {
+				continue
+			}
+			if fam, exists := s.families[name]; exists && fam.metricType != model.MetricCounter {
+				fam.series = make(map[string]*metricSeries)
+			}
+		}
+		if len(currentGauges) > 0 {
+			s.sourceGauges[source] = currentGauges
+		} else {
+			delete(s.sourceGauges, source)
+		}
+	}
 }
 
 // RecordPollResult updates internal exporter health metrics for a source poll.
 func (s *PrometheusSink) RecordPollResult(source string, err error) {
+	if source == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recordPollResultLocked(source, err)
+}
+
+// RecordSourcePoll updates source poll health, event totals, and last poll duration metrics.
+func (s *PrometheusSink) RecordSourcePoll(source string, events int, duration time.Duration, err error) {
 	if source == "" {
 		return
 	}
@@ -122,6 +246,78 @@ func (s *PrometheusSink) RecordPollResult(source string, err error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.recordPollResultLocked(source, err)
+
+	durFam := s.getOrCreateFamilyLocked(
+		metricPollDuration,
+		"Duration in seconds of the most recent Cloudflare telemetry source poll.",
+		model.MetricGauge,
+	)
+	durSeries, ok := durFam.series[key]
+	if !ok {
+		durSeries = &metricSeries{labels: copyLabels(labels)}
+		durFam.series[key] = durSeries
+	}
+	durSeries.value = duration.Seconds()
+
+	evFam := s.getOrCreateFamilyLocked(
+		metricSourceEvents,
+		"Total number of Cloudflare telemetry log events ingested by source.",
+		model.MetricCounter,
+	)
+	evSeries, ok := evFam.series[key]
+	if !ok {
+		evSeries = &metricSeries{labels: copyLabels(labels)}
+		evFam.series[key] = evSeries
+	}
+	if events > 0 {
+		evSeries.value += float64(events)
+	}
+}
+
+// RecordSinkDelivery updates per-sink event delivery counters partitioned by status (ok|error).
+func (s *PrometheusSink) RecordSinkDelivery(sink string, events int, err error) {
+	if sink == "" {
+		return
+	}
+	status := "ok"
+	if err != nil {
+		status = "error"
+	}
+	labels := map[string]string{
+		"sink":   sink,
+		"status": status,
+	}
+	key := canonicalLabelKey(labels)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fam := s.getOrCreateFamilyLocked(
+		metricSinkEvents,
+		"Total number of Cloudflare telemetry log events delivered by sink and status.",
+		model.MetricCounter,
+	)
+	ser, ok := fam.series[key]
+	if !ok {
+		ser = &metricSeries{labels: copyLabels(labels)}
+		fam.series[key] = ser
+	}
+	if events > 0 {
+		ser.value += float64(events)
+	}
+}
+
+func (s *PrometheusSink) recordPollResultLocked(source string, err error) {
+	labels := map[string]string{"source": source}
+	key := canonicalLabelKey(labels)
+
+	sh, ok := s.sources[source]
+	if !ok {
+		sh = &sourceHealth{}
+		s.sources[source] = sh
+	}
 
 	errFam := s.getOrCreateFamilyLocked(
 		metricPollErrors,
@@ -135,8 +331,17 @@ func (s *PrometheusSink) RecordPollResult(source string, err error) {
 	}
 	if err != nil {
 		errSeries.value++
+		sh.inError = true
+		sh.lastError = err.Error()
+		sh.errorCount++
 		return
 	}
+
+	now := time.Now().UTC()
+	sh.inError = false
+	sh.lastError = ""
+	sh.lastSuccess = now
+	sh.successes++
 
 	tsFam := s.getOrCreateFamilyLocked(
 		metricLastSuccessTS,
@@ -148,7 +353,7 @@ func (s *PrometheusSink) RecordPollResult(source string, err error) {
 		tsSeries = &metricSeries{labels: copyLabels(labels)}
 		tsFam.series[key] = tsSeries
 	}
-	tsSeries.value = float64(time.Now().UTC().Unix())
+	tsSeries.value = float64(now.Unix())
 }
 
 func (s *PrometheusSink) getOrCreateFamilyLocked(name, help string, mType model.MetricType) *metricFamily {
@@ -188,17 +393,68 @@ func (s *PrometheusSink) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.Render()))
 }
 
+type healthzSourceStatus struct {
+	Status      string `json:"status"`
+	LastSuccess string `json:"last_success,omitempty"`
+	LastError   string `json:"last_error,omitempty"`
+	Errors      int64  `json:"errors"`
+}
+
+type healthzResponse struct {
+	Status  string                         `json:"status"`
+	Sources map[string]healthzSourceStatus `json:"sources,omitempty"`
+}
+
 func (s *PrometheusSink) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
+
+	s.mu.RLock()
+	tracked := len(s.sources)
+	inErrorCount := 0
+	var totalSuccesses, totalErrors int64
+	var sourcesOut map[string]healthzSourceStatus
+	if tracked > 0 {
+		sourcesOut = make(map[string]healthzSourceStatus, tracked)
+		for name, sh := range s.sources {
+			totalSuccesses += sh.successes
+			totalErrors += sh.errorCount
+			st := healthzSourceStatus{
+				Status: "ok",
+				Errors: sh.errorCount,
+			}
+			if sh.inError {
+				inErrorCount++
+				st.Status = "error"
+				st.LastError = "poll_failed"
+			}
+			if !sh.lastSuccess.IsZero() {
+				st.LastSuccess = sh.lastSuccess.UTC().Format(time.RFC3339)
+			}
+			sourcesOut[name] = st
+		}
+	}
+	s.mu.RUnlock()
+
+	unhealthy := tracked > 0 && (inErrorCount == tracked || (totalSuccesses == 0 && totalErrors > 0))
+	statusCode := http.StatusOK
+	resp := healthzResponse{
+		Status:  "ok",
+		Sources: sourcesOut,
+	}
+	if unhealthy {
+		statusCode = http.StatusServiceUnavailable
+		resp.Status = "unhealthy"
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = w.Write([]byte("ok\n"))
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // Render formats all stored metric families in Prometheus text exposition format.
@@ -275,6 +531,9 @@ func (s *PrometheusSink) Start(ctx context.Context) error {
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	s.srv = srv
 	s.addr = ln.Addr().String()

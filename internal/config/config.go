@@ -50,6 +50,7 @@ type EventSourceConfig struct {
 	Interval        time.Duration `yaml:"interval"`
 	InitialLookback time.Duration `yaml:"initial_lookback"`
 	Limit           int           `yaml:"limit"`
+	MaxHosts        int           `yaml:"max_hosts"`
 }
 
 type WindowSourceConfig struct {
@@ -63,6 +64,7 @@ type HTTPGroupsSourceConfig struct {
 	Interval   time.Duration `yaml:"interval"`
 	Lag        time.Duration `yaml:"lag"`
 	Limit      int           `yaml:"limit"`
+	MaxHosts   int           `yaml:"max_hosts"`
 	Dimensions []string      `yaml:"dimensions"`
 }
 
@@ -78,6 +80,9 @@ type SinksConfig struct {
 	Loki       LokiSinkConfig       `yaml:"loki"`
 	Prometheus PrometheusSinkConfig `yaml:"prometheus"`
 	Stdout     StdoutSinkConfig     `yaml:"stdout"`
+	Syslog     SyslogSinkConfig     `yaml:"syslog"`
+	SplunkHEC  SplunkHECSinkConfig  `yaml:"splunk_hec"`
+	Webhook    WebhookSinkConfig    `yaml:"webhook"`
 }
 
 type OTLPSinkConfig struct {
@@ -105,10 +110,44 @@ type StdoutSinkConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
-type LoggingConfig struct {
-	Level  string `yaml:"level"`  // debug, info, warn, error
-	Format string `yaml:"format"` // json, text
+type SyslogSinkConfig struct {
+	Enabled               bool   `yaml:"enabled"`
+	Network               string `yaml:"network"` // udp, tcp, tcp+tls
+	Address               string `yaml:"address"`
+	Format                string `yaml:"format"` // leef, cef, json
+	Tag                   string `yaml:"tag"`
+	TLSInsecureSkipVerify bool   `yaml:"tls_insecure_skip_verify"`
 }
+
+type SplunkHECSinkConfig struct {
+	Enabled               bool   `yaml:"enabled"`
+	Endpoint              string `yaml:"endpoint"`
+	Token                 string `yaml:"token"`
+	Index                 string `yaml:"index"`
+	Source                string `yaml:"source"`
+	SourceType            string `yaml:"sourcetype"`
+	Host                  string `yaml:"host"`
+	BatchSize             int    `yaml:"batch_size"`
+	TLSInsecureSkipVerify bool   `yaml:"tls_insecure_skip_verify"`
+}
+
+type WebhookSinkConfig struct {
+	Enabled   bool              `yaml:"enabled"`
+	Endpoint  string            `yaml:"endpoint"`
+	Headers   map[string]string `yaml:"headers"`
+	BatchSize int               `yaml:"batch_size"`
+	WrapField string            `yaml:"wrap_field"`
+}
+
+type LoggingConfig struct {
+	Level             string        `yaml:"level"`              // debug, info, warn, error
+	Format            string        `yaml:"format"`             // json, text
+	HeartbeatInterval time.Duration `yaml:"heartbeat_interval"` // negative disables; 0 defaults to 5m
+}
+
+// DefaultMaxHosts bounds the number of distinct http_host values admitted per
+// metric-emitting source over the process lifetime; excess hosts fold into "_other_".
+const DefaultMaxHosts = 50
 
 var DefaultHTTPDimensions = []string{
 	"clientRequestHTTPHost",
@@ -149,6 +188,9 @@ func (c *Config) applyDefaults() {
 		c.Cloudflare.Timeout = 30 * time.Second
 	}
 	applyEventDefaults(&c.Sources.FirewallEvents, 2*time.Minute, 24*time.Hour, 1000)
+	if c.Sources.FirewallEvents.MaxHosts == 0 {
+		c.Sources.FirewallEvents.MaxHosts = DefaultMaxHosts
+	}
 	applyEventDefaults(&c.Sources.AccessRequests, 2*time.Minute, 24*time.Hour, 500)
 	applyEventDefaults(&c.Sources.AuditLogs, 5*time.Minute, 24*time.Hour, 200)
 
@@ -160,6 +202,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Sources.HTTPGroups.Limit == 0 {
 		c.Sources.HTTPGroups.Limit = 1000
+	}
+	if c.Sources.HTTPGroups.MaxHosts == 0 {
+		c.Sources.HTTPGroups.MaxHosts = DefaultMaxHosts
 	}
 	if len(c.Sources.HTTPGroups.Dimensions) == 0 {
 		c.Sources.HTTPGroups.Dimensions = append([]string(nil), DefaultHTTPDimensions...)
@@ -203,11 +248,38 @@ func (c *Config) applyDefaults() {
 		c.Sinks.Loki.Labels["job"] = "cloudflare"
 	}
 
+	if c.Sinks.Syslog.Network == "" {
+		c.Sinks.Syslog.Network = "tcp"
+	}
+	if c.Sinks.Syslog.Format == "" {
+		c.Sinks.Syslog.Format = "leef"
+	}
+	if c.Sinks.Syslog.Tag == "" {
+		c.Sinks.Syslog.Tag = "cloudflare-telemetry"
+	}
+
+	if c.Sinks.SplunkHEC.Source == "" {
+		c.Sinks.SplunkHEC.Source = "cloudflare-telemetry"
+	}
+	if c.Sinks.SplunkHEC.SourceType == "" {
+		c.Sinks.SplunkHEC.SourceType = "cloudflare:telemetry"
+	}
+	if c.Sinks.SplunkHEC.BatchSize == 0 {
+		c.Sinks.SplunkHEC.BatchSize = 500
+	}
+
+	if c.Sinks.Webhook.BatchSize == 0 {
+		c.Sinks.Webhook.BatchSize = 500
+	}
+
 	if c.Logging.Level == "" {
 		c.Logging.Level = "info"
 	}
 	if c.Logging.Format == "" {
 		c.Logging.Format = "json"
+	}
+	if c.Logging.HeartbeatInterval == 0 {
+		c.Logging.HeartbeatInterval = 5 * time.Minute
 	}
 }
 
@@ -231,7 +303,13 @@ func (c *Config) Validate() error {
 		return errors.New("at least one source must be enabled")
 	}
 	if !c.AnySinkEnabled() {
-		return errors.New("at least one sink (otlp, loki, prometheus, or stdout) must be enabled")
+		return errors.New("at least one sink (otlp, loki, prometheus, stdout, syslog, splunk_hec, or webhook) must be enabled")
+	}
+	if c.Sources.FirewallEvents.MaxHosts < 0 {
+		return errors.New("sources.firewall_events.max_hosts must be >= 0")
+	}
+	if c.Sources.HTTPGroups.MaxHosts < 0 {
+		return errors.New("sources.http_groups.max_hosts must be >= 0")
 	}
 	switch c.Checkpoint.Type {
 	case "memory":
@@ -252,6 +330,32 @@ func (c *Config) Validate() error {
 	if c.Sinks.OTLP.Enabled && c.Sinks.OTLP.LogsEndpoint == "" && c.Sinks.OTLP.MetricsEndpoint == "" {
 		return errors.New("sinks.otlp requires logs_endpoint and/or metrics_endpoint when enabled")
 	}
+	if c.Sinks.Syslog.Enabled {
+		if c.Sinks.Syslog.Address == "" {
+			return errors.New("sinks.syslog.address is required when sinks.syslog.enabled is true")
+		}
+		switch c.Sinks.Syslog.Network {
+		case "udp", "tcp", "tcp+tls":
+		default:
+			return fmt.Errorf("unsupported sinks.syslog.network %q (use udp, tcp, or tcp+tls)", c.Sinks.Syslog.Network)
+		}
+		switch c.Sinks.Syslog.Format {
+		case "leef", "cef", "json":
+		default:
+			return fmt.Errorf("unsupported sinks.syslog.format %q (use leef, cef, or json)", c.Sinks.Syslog.Format)
+		}
+	}
+	if c.Sinks.SplunkHEC.Enabled {
+		if c.Sinks.SplunkHEC.Endpoint == "" {
+			return errors.New("sinks.splunk_hec.endpoint is required when sinks.splunk_hec.enabled is true")
+		}
+		if c.Sinks.SplunkHEC.Token == "" {
+			return errors.New("sinks.splunk_hec.token is required when sinks.splunk_hec.enabled is true")
+		}
+	}
+	if c.Sinks.Webhook.Enabled && c.Sinks.Webhook.Endpoint == "" {
+		return errors.New("sinks.webhook.endpoint is required when sinks.webhook.enabled is true")
+	}
 	return nil
 }
 
@@ -268,5 +372,11 @@ func (c *Config) AnySourceEnabled() bool {
 
 func (c *Config) AnySinkEnabled() bool {
 	s := c.Sinks
-	return s.OTLP.Enabled || s.Loki.Enabled || s.Prometheus.Enabled || s.Stdout.Enabled
+	return s.OTLP.Enabled ||
+		s.Loki.Enabled ||
+		s.Prometheus.Enabled ||
+		s.Stdout.Enabled ||
+		s.Syslog.Enabled ||
+		s.SplunkHEC.Enabled ||
+		s.Webhook.Enabled
 }

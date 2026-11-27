@@ -1,6 +1,7 @@
 package sinks
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,13 +13,13 @@ import (
 )
 
 // StdoutSink writes normalized LogEvents as newline-delimited JSON (NDJSON).
+// Thread-safe with an injectable io.Writer for testing.
 type StdoutSink struct {
 	mu sync.Mutex
 	w  io.Writer
 }
 
-// NewStdoutSink creates a thread-safe NDJSON LogSink.
-// If w is nil, os.Stdout is used.
+// NewStdoutSink creates an NDJSON writer targeting w (defaults to os.Stdout if nil).
 func NewStdoutSink(w io.Writer) *StdoutSink {
 	if w == nil {
 		w = os.Stdout
@@ -31,27 +32,27 @@ func (s *StdoutSink) Name() string {
 	return "stdout"
 }
 
-// WriteLogs encodes each LogEvent as a single JSON line.
+// WriteLogs encodes events to a local buffer outside the lock, then issues a single locked write.
 func (s *StdoutSink) WriteLogs(ctx context.Context, events []model.LogEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	for _, ev := range events {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		raw, err := json.Marshal(ev)
-		if err != nil {
+		if err := enc.Encode(ev); err != nil {
 			return fmt.Errorf("marshal log event: %w", err)
 		}
-		raw = append(raw, '\n')
-		if _, err := s.w.Write(raw); err != nil {
-			return fmt.Errorf("write ndjson: %w", err)
-		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.w.Write(buf.Bytes()); err != nil {
+		return fmt.Errorf("write ndjson: %w", err)
 	}
 	return nil
 }

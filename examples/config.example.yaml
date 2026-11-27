@@ -28,6 +28,7 @@ sources:
     interval: 2m
     initial_lookback: 24h
     limit: 1000
+    max_hosts: 50  # caps distinct http_host labels in Prometheus metrics (overflow -> _other_); logs keep exact http.host
 
   # Zone-level HTTP traffic aggregates (GraphQL httpRequestsAdaptiveGroups — Free+)
   # Queries settled non-overlapping windows [watermark, now - lag].
@@ -37,6 +38,7 @@ sources:
     interval: 2m
     lag: 2m
     limit: 1000
+    max_hosts: 50  # caps distinct http_host labels in Prometheus metrics (overflow -> _other_)
     dimensions:
       - clientRequestHTTPHost
       - clientCountryName
@@ -83,14 +85,14 @@ sources:
 
 checkpoint:
   # Supported types:
-  #   memory - in-memory only (resets on restart)
-  #   file   - atomic JSON file persisted on disk
-  #   loki   - stateless resume by querying latest ingested timestamp from Loki
+  #   memory - in-memory only (default if omitted; resets on restart)
+  #   file   - atomic JSON file persisted on disk (requires file_path)
+  #   loki   - stateless resume by querying latest ingested timestamp from Loki (requires loki_url)
   type: "file"
   file_path: "/var/lib/cloudflare-telemetry/checkpoints.json"
   # When type is "loki":
   # loki_url: "http://loki:3100"
-  # loki_job: "cloudflare"
+  # loki_job: "cloudflare" # defaults to "cloudflare"
 
 sinks:
   # Prometheus / OpenMetrics scrape endpoint + /healthz
@@ -108,18 +110,51 @@ sinks:
     # tenant_id: "" # Optional X-Scope-OrgID header for multi-tenant Loki
 
   # Standards-compliant OTLP/HTTP JSON exporter (Grafana Alloy, OTel Collector, Elastic, Splunk, Datadog)
+  # Requires logs_endpoint and/or metrics_endpoint when enabled.
   otlp:
     enabled: false
     logs_endpoint: "http://otel-collector:4318/v1/logs"
     metrics_endpoint: "http://otel-collector:4318/v1/metrics"
     service_name: "cloudflare-telemetry"
-    headers: {}
-      # Authorization: "Bearer ${OTLP_TOKEN}"
+    # headers:
+    #   Authorization: "Bearer ${OTLP_TOKEN}"
 
   # Newline-delimited JSON (NDJSON) to stdout for container log collectors
   stdout:
     enabled: false
 
+  # Enterprise SIEM Syslog sink (RFC5424 over UDP, TCP, or TLS)
+  # Supports IBM QRadar LEEF 2.0 (leef), ArcSight/Wazuh/Graylog CEF:0 (cef), or JSON (json).
+  syslog:
+    enabled: false
+    network: "tcp"                        # udp, tcp, tcp+tls
+    address: "qradar.example.com:514"     # host:port (514 for udp/tcp, 6514 for tcp+tls)
+    format: "leef"                        # leef, cef, json
+    tag: "cloudflare-telemetry"
+    tls_insecure_skip_verify: false       # only for self-signed certs with tcp+tls
+
+  # Native Splunk HTTP Event Collector (HEC) sink
+  splunk_hec:
+    enabled: false
+    endpoint: "https://splunk.example.com:8088/services/collector/event"
+    token: "${SPLUNK_HEC_TOKEN}"
+    index: "cloudflare"                   # optional; uses token default index if omitted
+    source: "cloudflare-telemetry"
+    sourcetype: "cloudflare:telemetry"
+    # host: ""                            # optional; defaults to container hostname
+    batch_size: 500
+    tls_insecure_skip_verify: false
+
+  # Generic REST / Webhook SIEM sink (batched JSON array or wrapped object)
+  webhook:
+    enabled: false
+    endpoint: "https://siem.example.com/api/v1/events"
+    batch_size: 500
+    # wrap_field: "events"                # optional; wraps batch as {"events": [...]} instead of raw [...]
+    # headers:
+    #   Authorization: "Bearer ${SIEM_WEBHOOK_TOKEN}"
+
 logging:
-  level: "info"   # debug, info, warn, error
-  format: "json"  # json, text
+  level: "info"              # debug, info, warn, error
+  format: "json"             # json, text
+  heartbeat_interval: 5m     # periodic system health heartbeat log (0 defaults to 5m; negative disables)

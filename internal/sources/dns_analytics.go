@@ -2,8 +2,10 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/checkpoint"
@@ -51,6 +53,9 @@ type DNSAnalyticsSource struct {
 	cfg    config.WindowSourceConfig
 	logger *slog.Logger
 	now    func() time.Time
+
+	mu                 sync.Mutex
+	pendingCheckpoints []pendingCheckpoint
 }
 
 func NewDNSAnalyticsSource(
@@ -86,10 +91,15 @@ type dnsMetricKey struct {
 }
 
 func (s *DNSAnalyticsSource) Poll(ctx context.Context) ([]model.LogEvent, []model.MetricSample, error) {
+	s.mu.Lock()
+	s.pendingCheckpoints = nil
+	s.mu.Unlock()
+
 	now := s.now().UTC()
 	var (
-		metrics  []model.MetricSample
-		firstErr error
+		metrics   []model.MetricSample
+		pendingCP []pendingCheckpoint
+		firstErr  error
 	)
 
 	for _, z := range s.zones {
@@ -143,10 +153,34 @@ func (s *DNSAnalyticsSource) Poll(ctx context.Context) ([]model.LogEvent, []mode
 			})
 		}
 
-		if err := s.store.Set(ctx, cpKey, to); err != nil {
-			s.logger.Warn("failed to persist dns_analytics checkpoint", "zone", z.Name, "error", err)
-		}
+		pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: to})
 	}
 
+	s.mu.Lock()
+	s.pendingCheckpoints = pendingCP
+	s.mu.Unlock()
+
 	return nil, metrics, firstErr
+}
+
+func (s *DNSAnalyticsSource) Commit(ctx context.Context) error {
+	s.mu.Lock()
+	cps := s.pendingCheckpoints
+	s.pendingCheckpoints = nil
+	s.mu.Unlock()
+
+	var errs []error
+	for _, cp := range cps {
+		if err := s.store.Set(ctx, cp.key, cp.ts); err != nil {
+			s.logger.Warn("failed to persist dns_analytics checkpoint", "zone", cp.zone, "error", err)
+			errs = append(errs, fmt.Errorf("dns_analytics checkpoint %s: %w", cp.zone, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *DNSAnalyticsSource) Discard() {
+	s.mu.Lock()
+	s.pendingCheckpoints = nil
+	s.mu.Unlock()
 }

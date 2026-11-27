@@ -1,8 +1,11 @@
 # cloudflare-telemetry
 
+[![CI](https://github.com/odysseylab-org/cloudflare-telemetry/actions/workflows/ci.yml/badge.svg)](https://github.com/odysseylab-org/cloudflare-telemetry/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A lightweight, single-binary, SIEM-agnostic telemetry collector for Cloudflare Free, Pro, Business, and Enterprise plans.
 
-`cloudflare-telemetry` polls Cloudflare's GraphQL Analytics and REST APIs on non-overlapping settled windows, normalizes logs and metrics into an OpenTelemetry / ECS-friendly schema with canonicalized `ray_id` values, and fans them out to **Prometheus**, **Loki**, **OTLP/HTTP**, or **stdout NDJSON**.
+`cloudflare-telemetry` polls Cloudflare's GraphQL Analytics and REST APIs on non-overlapping settled windows, normalizes logs and metrics into an OpenTelemetry / ECS-friendly schema with canonicalized `ray_id` values, and fans them out to **Prometheus**, **Loki**, **OTLP/HTTP**, **Syslog (LEEF 2.0 / CEF:0 / JSON)**, **Splunk HEC**, **Webhook**, or **stdout NDJSON**.
 
 ## Architecture
 
@@ -31,14 +34,17 @@ A lightweight, single-binary, SIEM-agnostic telemetry collector for Cloudflare F
                          │  ├─ Prometheus (/metrics, /healthz) │
                          │  ├─ Loki (/loki/api/v1/push)        │
                          │  ├─ OTLP/HTTP JSON (logs & metrics) │
+                         │  ├─ Syslog (LEEF 2.0 / CEF / JSON)  │
+                         │  ├─ Splunk HEC (/services/collector)│
+                         │  ├─ Webhook (generic REST SIEM)     │
                          │  └─ Stdout (NDJSON)                 │
                          └──────────────────┬──────────────────┘
                                             │
-            ┌───────────────┬───────────────┼───────────────┐
-            ▼               ▼               ▼               ▼
-       Prometheus         Loki        OTLP Collector      stdout
-      (Grafana/VM)     (Grafana)    (Alloy/Elastic/     (Docker/K8s
-                                     Splunk/Datadog)     log driver)
+        ┌──────────────┬──────────────┬─────┴────────┬──────────────┐
+        ▼              ▼              ▼              ▼              ▼
+   Prometheus        Loki       OTLP Collector  Enterprise SIEM   stdout
+  (Grafana/VM)    (Grafana)    (Alloy/Elastic/  (QRadar/Splunk/  (Docker/K8s
+                                 Datadog)       Wazuh/Webhook)   log driver)
 ```
 
 Key design properties:
@@ -53,17 +59,32 @@ Key design properties:
 
 | Source (`sources.*`) | Cloudflare API / Dataset | Min Plan | Logs (`dataset`) | Prometheus Metrics |
 |---|---|---|---|---|
-| `firewall_events` | GraphQL `firewallEventsAdaptive` | **Free** | `firewall` | `cloudflare_zone_waf_events_total{zone,host,country,action,source}` |
-| `http_groups` | GraphQL `httpRequestsAdaptiveGroups` | **Free** | — | `cloudflare_zone_requests_total{zone,host,country,edge_status,reached_origin,security_action}` |
+| `firewall_events` | GraphQL `firewallEventsAdaptive` | **Free** | `firewall` | `cloudflare_zone_waf_events_total{zone,http_host,country,action,source}` |
+| `http_groups` | GraphQL `httpRequestsAdaptiveGroups` | **Free** | — | `cloudflare_zone_requests_total{zone,http_host,country,edge_status,reached_origin,security_action}` |
 | `access_requests` | REST `/accounts/{id}/access/logs/access_requests` | **Free** (Zero Trust) | `access` | `cloudflare_access_requests_total{account,app_uid,allowed,country}` |
 | `audit_logs` | REST `/accounts/{id}/audit_logs` | **Free** | `audit` | `cloudflare_audit_events_total{account,action,interface}` |
-| `tunnel_status` | REST `/accounts/{id}/cfd_tunnel` | **Free** (Zero Trust) | `tunnel` (on state change) | `cloudflare_tunnel_up{account,tunnel_name,status}`, `cloudflare_tunnel_connections{account,tunnel_name,colo,client_version}` |
+| `tunnel_status` | REST `/accounts/{id}/cfd_tunnel` | **Free** (Zero Trust) | `tunnel` (on state change) | `cloudflare_tunnel_up{account,tunnel_name}`, `cloudflare_tunnel_connections{account,tunnel_name,colo,client_version}` |
 | `dns_analytics` | GraphQL `dnsAnalyticsAdaptiveGroups` | **Free** | — | `cloudflare_zone_dns_queries_total{zone,query_type,response_code}` |
 | `http_1m` | GraphQL `httpRequests1mGroups` | **Pro+** | — | `cloudflare_zone_requests_1m_total{zone,status}` |
 
-Exporter health metrics (always exposed on `/metrics` when Prometheus sink is enabled):
-- `cloudflare_telemetry_last_success_timestamp_seconds{source}`
-- `cloudflare_telemetry_poll_errors_total{source}`
+> **Why `http_host` instead of `host`?** `cloudflare_zone_requests_total` and `cloudflare_zone_waf_events_total` intentionally use the `http_host` label to avoid Prometheus renaming `host` to `exported_host` when scrape configs attach a target `host` label.
+
+### Exporter Health & Delivery Metrics
+
+Always exposed on `/metrics` when the Prometheus sink is enabled:
+- `cloudflare_telemetry_info{version}` — build version gauge (value `1`)
+- `cloudflare_telemetry_last_success_timestamp_seconds{source}` — Unix timestamp of the last successful poll per source
+- `cloudflare_telemetry_poll_errors_total{source}` — cumulative poll error counter per source
+- `cloudflare_telemetry_poll_duration_seconds{source}` — gauge of the most recent poll duration in seconds
+- `cloudflare_telemetry_source_events_total{source}` — cumulative log events fetched per source
+- `cloudflare_telemetry_sink_events_total{sink,status="ok|error"}` — cumulative log events delivered (or failed) per sink
+
+### Operational Logging & Health Heartbeat
+
+`cloudflare-telemetry` emits structured JSON (or text) operational logs via `slog`:
+- **Source poll logs**: logged at `INFO` whenever a poll fetches events or metrics (`source`, `events_fetched`, `metrics_fetched`, `duration_ms`, `status="ok"`), and at `WARN` on poll failure.
+- **Per-sink delivery logs**: logged at `INFO` on every log sink batch delivery (`sink`, `events_sent`, `duration_ms`, `status="ok"`), and at `WARN` on delivery error (`sink`, `events_attempted`, `duration_ms`, `status="error"`, `error`).
+- **System health heartbeat**: controlled by `logging.heartbeat_interval` (defaults to `5m`; set to a negative duration such as `-1s` to disable). Periodically logs `INFO` with `msg="system health heartbeat"`, `status="healthy"|"degraded"`, `uptime`, `sources_total`, `sources_healthy`, `events_ingested_total`, `sink_deliveries_ok`, and `sink_deliveries_failed`.
 
 ---
 
@@ -78,13 +99,17 @@ Create a **Custom API Token** in the Cloudflare Dashboard with **Read-only** per
 | **Account** | Account → Account Analytics | Read | Account-level GraphQL metadata (optional) |
 | **Account** | Account → Audit Logs | Read | `audit_logs` |
 | **Account** | Account → Access: Audit Logs | Read | `access_requests` |
-| **Account** | Account → Cloudflare One Connector: cloudflared *(or Cloudflare One Connectors)* | Read | `tunnel_status` |
+| **Account** | Account → Cloudflare One Connector: cloudflared | Read | `tunnel_status` *(labeled **Cloudflare One Connectors** in some dashboard versions)* |
 
-No **Edit** or **Write** permissions are required for any source.
+Notes:
+- `firewall_events`, `http_groups`, `dns_analytics`, and `http_1m` all query Cloudflare's GraphQL Analytics API and require `Zone → Analytics → Read`.
+- No **Edit** or **Write** permissions are required for any source.
 
 ---
 
 ## Quick Start
+
+Pre-built multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR at `ghcr.io/odysseylab-org/cloudflare-telemetry`, or you can install from source with `go install github.com/odysseylab-org/cloudflare-telemetry/cmd/cloudflare-telemetry@latest`.
 
 1. Copy [`examples/config.example.yaml`](examples/config.example.yaml) to `config.yaml` and enable the sources/sinks you need.
 2. Copy [`examples/docker-compose.example.yml`](examples/docker-compose.example.yml) to `docker-compose.yml`.
@@ -155,9 +180,43 @@ sinks:
       Authorization: "Bearer ${ELASTIC_APM_SECRET_TOKEN}"
 ```
 
-### Splunk (OpenTelemetry Collector / HEC via OTel)
+### IBM QRadar / ArcSight / Wazuh / Graylog (Syslog — LEEF 2.0, CEF:0, JSON)
 
-Point `cloudflare-telemetry` at your Splunk Distribution of OpenTelemetry Collector (`4318`):
+Stream normalized Cloudflare security and audit events over RFC5424 Syslog using `udp`, `tcp`, or `tcp+tls` (with automatic reconnect on write failure):
+
+```yaml
+sinks:
+  syslog:
+    enabled: true
+    network: "tcp+tls"                    # udp, tcp, or tcp+tls
+    address: "qradar.example.com:6514"    # 514 for udp/tcp, 6514 for tcp+tls
+    format: "leef"                        # leef (IBM QRadar LEEF 2.0), cef (CEF:0), or json
+    tag: "cloudflare-telemetry"
+    tls_insecure_skip_verify: false
+```
+
+- **`leef`**: IBM QRadar LEEF 2.0 (`LEEF:2.0|OdysseyLab|cloudflare-telemetry|0.1|<eventID>|\t...`) with tab-delimited `devTime`, `src`, `dst`, `url`, `action`, `cfRayId`, `dataset`, `zone`, and `usrName` fields.
+- **`cef`**: ArcSight / Wazuh / Graylog CEF:0 (`CEF:0|OdysseyLab|cloudflare-telemetry|0.1|<dataset>|<name>|<sev>|...`) with CEF-escaped extension pairs.
+- **`json`**: compact JSON payload of the normalized event inside the RFC5424 message.
+
+### Splunk (Native HEC or OpenTelemetry Collector)
+
+Send batched events directly to **Splunk HTTP Event Collector (HEC)** with automatic 429/5xx retry and `HTTP_PROXY` support:
+
+```yaml
+sinks:
+  splunk_hec:
+    enabled: true
+    endpoint: "https://splunk.example.com:8088/services/collector/event"
+    token: "${SPLUNK_HEC_TOKEN}"
+    index: "cloudflare"
+    source: "cloudflare-telemetry"
+    sourcetype: "cloudflare:telemetry"
+    batch_size: 500
+    tls_insecure_skip_verify: false
+```
+
+Alternatively, forward both logs and metrics via the **Splunk Distribution of OpenTelemetry Collector** (`4318`):
 
 ```yaml
 sinks:
@@ -166,6 +225,21 @@ sinks:
     logs_endpoint: "http://splunk-otel-collector:4318/v1/logs"
     metrics_endpoint: "http://splunk-otel-collector:4318/v1/metrics"
     service_name: "cloudflare-telemetry"
+```
+
+### Generic REST / Webhook SIEM
+
+Push batched JSON events to any HTTP/REST SIEM or ingestion pipeline (Sentinel custom connector, Cribl, Vector, Fluentd, Panther, or custom APIs):
+
+```yaml
+sinks:
+  webhook:
+    enabled: true
+    endpoint: "https://siem.example.com/api/v1/events"
+    batch_size: 500
+    wrap_field: "events"                  # optional: sends {"events": [...]} instead of a raw JSON array
+    headers:
+      Authorization: "Bearer ${SIEM_WEBHOOK_TOKEN}"
 ```
 
 ### Datadog (OTLP Ingest via Datadog Agent)

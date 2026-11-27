@@ -5,11 +5,13 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/checkpoint"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/cloudflare"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/sinks"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/sources"
 )
@@ -23,6 +25,14 @@ type Runner struct {
 	fanout *sinks.Fanout
 	prom   *sinks.PrometheusSink
 	logger *slog.Logger
+
+	startedAt            time.Time
+	eventsIngested       atomic.Int64
+	sinkDeliveriesOK     atomic.Int64
+	sinkDeliveriesFailed atomic.Int64
+
+	healthMu      sync.Mutex
+	sourceHealthy map[string]bool
 }
 
 // New constructs a Runner. prom may be nil if the Prometheus sink is disabled.
@@ -37,19 +47,51 @@ func New(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Runner{
-		cfg:    cfg,
-		client: client,
-		store:  store,
-		fanout: fanout,
-		prom:   prom,
-		logger: logger,
+	r := &Runner{
+		cfg:           cfg,
+		client:        client,
+		store:         store,
+		fanout:        fanout,
+		prom:          prom,
+		logger:        logger,
+		sourceHealthy: make(map[string]bool),
 	}
+	if r.fanout != nil {
+		r.fanout.SetDeliveryObserver(r.observeSinkDelivery)
+	}
+	return r
+}
+
+func (r *Runner) observeSinkDelivery(sinkName string, eventCount int, duration time.Duration, err error) {
+	if r.prom != nil {
+		r.prom.RecordSinkDelivery(sinkName, eventCount, err)
+	}
+	durationMs := duration.Milliseconds()
+	if err != nil {
+		r.sinkDeliveriesFailed.Add(1)
+		r.logger.Warn("sink delivery failed",
+			"sink", sinkName,
+			"events_attempted", eventCount,
+			"duration_ms", durationMs,
+			"status", "error",
+			"error", err,
+		)
+		return
+	}
+	r.sinkDeliveriesOK.Add(1)
+	r.logger.Info("sink delivery succeeded",
+		"sink", sinkName,
+		"events_sent", eventCount,
+		"duration_ms", durationMs,
+		"status", "ok",
+	)
 }
 
 // Run resolves zones, probes capabilities, starts all enabled sources, and blocks until
 // ctx is canceled and all polling goroutines exit cleanly.
 func (r *Runner) Run(ctx context.Context) error {
+	r.startedAt = time.Now()
+
 	zones, err := r.resolveZones(ctx)
 	if err != nil {
 		r.logger.Warn("zone discovery failed; zone-scoped sources will be skipped", "error", err)
@@ -63,6 +105,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
 	}
+
+	r.healthMu.Lock()
+	r.sourceHealthy = make(map[string]bool, len(activeSources))
+	for _, src := range activeSources {
+		r.sourceHealthy[src.Name()] = true
+	}
+	r.healthMu.Unlock()
 
 	r.logger.Info("starting cloudflare-telemetry runner",
 		"zones", len(zones),
@@ -78,10 +127,59 @@ func (r *Runner) Run(ctx context.Context) error {
 		}(src)
 	}
 
+	if hbInterval := r.cfg.Logging.HeartbeatInterval; hbInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.runHeartbeat(ctx, hbInterval)
+		}()
+	}
+
 	<-ctx.Done()
 	r.logger.Info("shutting down runner")
 	wg.Wait()
 	return nil
+}
+
+func (r *Runner) runHeartbeat(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.logHeartbeat()
+		}
+	}
+}
+
+func (r *Runner) logHeartbeat() {
+	r.healthMu.Lock()
+	sourcesTotal := len(r.sourceHealthy)
+	sourcesHealthy := 0
+	for _, ok := range r.sourceHealthy {
+		if ok {
+			sourcesHealthy++
+		}
+	}
+	r.healthMu.Unlock()
+
+	status := "healthy"
+	if sourcesTotal > 0 && sourcesHealthy < sourcesTotal {
+		status = "degraded"
+	}
+
+	r.logger.Info("system health heartbeat",
+		"status", status,
+		"uptime", time.Since(r.startedAt).Round(time.Second).String(),
+		"sources_total", sourcesTotal,
+		"sources_healthy", sourcesHealthy,
+		"events_ingested_total", r.eventsIngested.Load(),
+		"sink_deliveries_ok", r.sinkDeliveriesOK.Load(),
+		"sink_deliveries_failed", r.sinkDeliveriesFailed.Load(),
+	)
 }
 
 func (r *Runner) resolveZones(ctx context.Context) ([]config.ZoneConfig, error) {
@@ -239,39 +337,103 @@ func (r *Runner) pollOnce(ctx context.Context, src sources.Source) {
 	}
 	start := time.Now()
 	events, metrics, pollErr := src.Poll(ctx)
+	fetchDur := time.Since(start)
+
+	if len(events) > 0 {
+		r.eventsIngested.Add(int64(len(events)))
+	}
+
+	if pollErr != nil {
+		r.logger.Warn("source fetch failed",
+			"source", src.Name(),
+			"events_fetched", len(events),
+			"metrics_fetched", len(metrics),
+			"duration_ms", fetchDur.Milliseconds(),
+			"status", "error",
+			"error", pollErr,
+		)
+	} else if len(events) > 0 || len(metrics) > 0 {
+		r.logger.Info("source fetch succeeded",
+			"source", src.Name(),
+			"events_fetched", len(events),
+			"metrics_fetched", len(metrics),
+			"duration_ms", fetchDur.Milliseconds(),
+			"status", "ok",
+		)
+	} else {
+		r.logger.Debug("source fetch returned no data",
+			"source", src.Name(),
+			"events_fetched", 0,
+			"metrics_fetched", 0,
+			"duration_ms", fetchDur.Milliseconds(),
+			"status", "ok",
+		)
+	}
 
 	var sinkErrs []error
-	if len(events) > 0 {
-		if err := r.fanout.WriteLogs(ctx, events); err != nil {
-			sinkErrs = append(sinkErrs, err)
+	var metricsEmitted bool
+	if r.fanout != nil {
+		if len(events) > 0 {
+			if err := r.fanout.WriteLogs(ctx, events); err != nil {
+				sinkErrs = append(sinkErrs, err)
+			}
 		}
-	}
-	if len(metrics) > 0 {
-		if err := r.fanout.WriteMetrics(ctx, metrics); err != nil {
-			sinkErrs = append(sinkErrs, err)
+		_, isCommitter := src.(sources.Committer)
+		if !(isCommitter && len(sinkErrs) > 0 && hasCounterMetrics(metrics)) {
+			if pollErr == nil {
+				metricsEmitted = true
+				if err := r.fanout.WriteSourceMetrics(ctx, src.Name(), metrics); err != nil {
+					sinkErrs = append(sinkErrs, err)
+				}
+			} else if len(metrics) > 0 {
+				metricsEmitted = true
+				if err := r.fanout.WriteMetrics(ctx, metrics); err != nil {
+					sinkErrs = append(sinkErrs, err)
+				}
+			}
 		}
 	}
 
-	totalErr := errors.Join(append([]error{pollErr}, sinkErrs...)...)
+	var commitErr error
+	if c, ok := src.(sources.Committer); ok {
+		if len(sinkErrs) == 0 {
+			if err := c.Commit(ctx); err != nil {
+				commitErr = err
+				r.logger.Warn("failed to commit source state", "source", src.Name(), "error", err)
+			}
+		} else {
+			if metricsEmitted && len(metrics) > 0 {
+				if hc, ok := src.(sources.MetricHostCommitter); ok {
+					hc.CommitHosts()
+				}
+			}
+			c.Discard()
+		}
+	}
+
+	var allErrs []error
+	if pollErr != nil {
+		allErrs = append(allErrs, pollErr)
+	}
+	allErrs = append(allErrs, sinkErrs...)
+	if commitErr != nil {
+		allErrs = append(allErrs, commitErr)
+	}
+	totalErr := errors.Join(allErrs...)
+	r.healthMu.Lock()
+	r.sourceHealthy[src.Name()] = (totalErr == nil)
+	r.healthMu.Unlock()
+
 	if r.prom != nil {
-		r.prom.RecordPollResult(src.Name(), totalErr)
+		r.prom.RecordSourcePoll(src.Name(), len(events), time.Since(start), totalErr)
 	}
+}
 
-	duration := time.Since(start).Round(time.Millisecond)
-	if totalErr != nil {
-		r.logger.Warn("source poll completed with error",
-			"source", src.Name(),
-			"events", len(events),
-			"metrics", len(metrics),
-			"duration", duration.String(),
-			"error", totalErr,
-		)
-		return
+func hasCounterMetrics(samples []model.MetricSample) bool {
+	for _, s := range samples {
+		if s.Type == model.MetricCounter {
+			return true
+		}
 	}
-	r.logger.Debug("source poll succeeded",
-		"source", src.Name(),
-		"events", len(events),
-		"metrics", len(metrics),
-		"duration", duration.String(),
-	)
+	return false
 }

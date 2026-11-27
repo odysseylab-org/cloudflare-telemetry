@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-// FileStore persists checkpoints as an atomically-written JSON file (temp file + rename).
+// FileStore persists checkpoints as an atomically-written JSON file (temp file + fsync + rename).
+// In-memory state is mutated only after the atomic rename succeeds.
 type FileStore struct {
 	mu    sync.RWMutex
 	path  string
@@ -52,12 +53,28 @@ func (s *FileStore) Get(_ context.Context, key string) (time.Time, bool) {
 	return ts, ok
 }
 
-func (s *FileStore) Set(_ context.Context, key string, ts time.Time) error {
+func (s *FileStore) Set(ctx context.Context, key string, ts time.Time) error {
+	return s.SetBatch(ctx, map[string]time.Time{key: ts})
+}
+
+// SetBatch persists all updates in a single atomic marshal + fsync + rename,
+// mutating s.items only after the rename succeeds.
+func (s *FileStore) SetBatch(_ context.Context, updates map[string]time.Time) error {
+	if len(updates) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.items[key] = ts.UTC()
-	data, err := json.MarshalIndent(s.items, "", "  ")
+	next := make(map[string]time.Time, len(s.items)+len(updates))
+	for k, v := range s.items {
+		next[k] = v
+	}
+	for k, v := range updates {
+		next[k] = v.UTC()
+	}
+
+	data, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal checkpoints: %w", err)
 	}
@@ -95,5 +112,6 @@ func (s *FileStore) Set(_ context.Context, key string, ts time.Time) error {
 		return fmt.Errorf("rename checkpoint file: %w", err)
 	}
 	cleanup = false
+	s.items = next
 	return nil
 }

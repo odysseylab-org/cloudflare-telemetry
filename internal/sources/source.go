@@ -16,6 +16,28 @@ type Source interface {
 	Poll(ctx context.Context) ([]model.LogEvent, []model.MetricSample, error)
 }
 
+// Committer is optionally implemented by sources that stage checkpoint,
+// deduplication, and state transitions during Poll and commit them only
+// after sink writes succeed.
+type Committer interface {
+	Commit(ctx context.Context) error
+	Discard()
+}
+
+// MetricHostCommitter is optionally implemented by sources with a bounded host
+// allow-list so the runner can lock staged host admissions once metrics have
+// been dispatched to metric sinks (preserving cardinality bounds even when a
+// sibling sink fails and checkpoints/dedupe are rolled back via Discard).
+type MetricHostCommitter interface {
+	CommitHosts()
+}
+
+type pendingCheckpoint struct {
+	key  string
+	zone string
+	ts   time.Time
+}
+
 // settledWindow computes a half-open settled polling window [from, to) that ends at
 // now - lag truncated to trunc. If no prior watermark exists, from defaults to
 // to - fallbackLookback. Returns ok=false when no new settled time has elapsed.

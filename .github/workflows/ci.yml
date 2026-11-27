@@ -26,8 +26,11 @@ jobs:
       - name: Go Vet
         run: go vet ./...
 
-      - name: Go Test (with race detector)
-        run: go test -race -count=1 ./...
+      - name: Go Test (with race detector & coverage)
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Coverage Summary
+        run: go tool cover -func=coverage.out
 
   docker:
     name: Docker Build Check

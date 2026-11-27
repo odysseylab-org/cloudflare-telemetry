@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,17 +16,22 @@ import (
 	"time"
 )
 
-const lokiLookback = 30 * 24 * time.Hour
+var lokiProgressiveLookbacks = []time.Duration{
+	24 * time.Hour,
+	7 * 24 * time.Hour,
+	30 * 24 * time.Hour,
+}
 
 // LokiStore is a stateless checkpoint store that queries Loki on the first Get for a
 // "<dataset>:<scope>" key to resume from the latest ingested log timestamp, then caches
 // watermarks in memory.
 type LokiStore struct {
-	baseURL string
-	job     string
-	http    *http.Client
-	logger  *slog.Logger
-	now     func() time.Time
+	baseURL  string
+	job      string
+	tenantID string
+	http     *http.Client
+	logger   *slog.Logger
+	now      func() time.Time
 
 	mu     sync.RWMutex
 	cache  map[string]time.Time
@@ -45,18 +51,28 @@ func NewLokiStore(lokiURL, job string, logger *slog.Logger) (*LokiStore, error) 
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyFromEnvironment
+	transport.MaxIdleConnsPerHost = 16
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &LokiStore{
 		baseURL: strings.TrimRight(lokiURL, "/"),
 		job:     job,
 		http: &http.Client{
 			Timeout:   10 * time.Second,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		logger: logger,
 		now:    time.Now,
 		cache:  make(map[string]time.Time),
 		probed: make(map[string]bool),
 	}, nil
+}
+
+// SetTenantID configures an optional X-Scope-OrgID header for multi-tenant Loki clusters.
+func (s *LokiStore) SetTenantID(tenantID string) {
+	s.tenantID = strings.TrimSpace(tenantID)
 }
 
 func (s *LokiStore) Get(ctx context.Context, key string) (time.Time, bool) {
@@ -73,8 +89,9 @@ func (s *LokiStore) Get(ctx context.Context, key string) (time.Time, bool) {
 
 	ts, found, err := s.queryLatest(ctx, key)
 	if err != nil {
-		s.logger.Warn("loki checkpoint lookup failed, starting from initial lookback",
+		s.logger.Warn("loki checkpoint lookup failed, will retry on next poll",
 			"key", key, "error", err)
+		return time.Time{}, false
 	}
 
 	s.mu.Lock()
@@ -112,14 +129,34 @@ type lokiQueryRangeResponse struct {
 
 func (s *LokiStore) queryLatest(ctx context.Context, key string) (time.Time, bool, error) {
 	dataset := key
+	scope := ""
 	if idx := strings.IndexByte(key, ':'); idx > 0 {
 		dataset = key[:idx]
+		scope = key[idx+1:]
+	}
+
+	// Build LogQL selector. When scope looks like a DNS zone name (contains '.'),
+	// filter on the low-cardinality `zone` stream label written by LokiSink so
+	// multi-zone checkpoints never collide.
+	logql := fmt.Sprintf(`{job=%q,dataset=%q}`, s.job, dataset)
+	if strings.Contains(scope, ".") {
+		logql = fmt.Sprintf(`{job=%q,dataset=%q,zone=%q}`, s.job, dataset, scope)
 	}
 
 	end := s.now().UTC()
-	start := end.Add(-lokiLookback)
+	for _, lookback := range lokiProgressiveLookbacks {
+		ts, found, err := s.queryRangeWindow(ctx, logql, end.Add(-lookback), end)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		if found {
+			return ts, true, nil
+		}
+	}
+	return time.Time{}, false, nil
+}
 
-	logql := fmt.Sprintf(`{job=%q,dataset=%q}`, s.job, dataset)
+func (s *LokiStore) queryRangeWindow(ctx context.Context, logql string, start, end time.Time) (time.Time, bool, error) {
 	params := url.Values{
 		"query":     {logql},
 		"limit":     {"1"},
@@ -134,12 +171,18 @@ func (s *LokiStore) queryLatest(ctx context.Context, key string) (time.Time, boo
 		return time.Time{}, false, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if s.tenantID != "" {
+		req.Header.Set("X-Scope-OrgID", s.tenantID)
+	}
 
 	resp, err := s.http.Do(req)
 	if err != nil {
 		return time.Time{}, false, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {

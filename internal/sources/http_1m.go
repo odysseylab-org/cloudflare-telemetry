@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -57,9 +58,10 @@ type HTTP1mSource struct {
 	logger *slog.Logger
 	now    func() time.Time
 
-	mu      sync.Mutex
-	enabled map[string]bool
-	probed  map[string]bool
+	mu                 sync.Mutex
+	enabled            map[string]bool
+	probed             map[string]bool
+	pendingCheckpoints []pendingCheckpoint
 }
 
 // NewHTTP1mSource creates an HTTP1mSource. If caps is provided, pre-probed zone capabilities
@@ -133,10 +135,15 @@ type http1mMetricKey struct {
 }
 
 func (s *HTTP1mSource) Poll(ctx context.Context) ([]model.LogEvent, []model.MetricSample, error) {
+	s.mu.Lock()
+	s.pendingCheckpoints = nil
+	s.mu.Unlock()
+
 	now := s.now().UTC()
 	var (
-		metrics  []model.MetricSample
-		firstErr error
+		metrics   []model.MetricSample
+		pendingCP []pendingCheckpoint
+		firstErr  error
 	)
 
 	for _, z := range s.zones {
@@ -194,10 +201,34 @@ func (s *HTTP1mSource) Poll(ctx context.Context) ([]model.LogEvent, []model.Metr
 			})
 		}
 
-		if err := s.store.Set(ctx, cpKey, to); err != nil {
-			s.logger.Warn("failed to persist http_1m checkpoint", "zone", z.Name, "error", err)
-		}
+		pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: to})
 	}
 
+	s.mu.Lock()
+	s.pendingCheckpoints = pendingCP
+	s.mu.Unlock()
+
 	return nil, metrics, firstErr
+}
+
+func (s *HTTP1mSource) Commit(ctx context.Context) error {
+	s.mu.Lock()
+	cps := s.pendingCheckpoints
+	s.pendingCheckpoints = nil
+	s.mu.Unlock()
+
+	var errs []error
+	for _, cp := range cps {
+		if err := s.store.Set(ctx, cp.key, cp.ts); err != nil {
+			s.logger.Warn("failed to persist http_1m checkpoint", "zone", cp.zone, "error", err)
+			errs = append(errs, fmt.Errorf("http_1m checkpoint %s: %w", cp.zone, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *HTTP1mSource) Discard() {
+	s.mu.Lock()
+	s.pendingCheckpoints = nil
+	s.mu.Unlock()
 }

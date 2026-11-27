@@ -48,8 +48,9 @@ type TunnelStatusSource struct {
 	logger    *slog.Logger
 	now       func() time.Time
 
-	mu   sync.Mutex
-	prev map[string]tunnelSnapshot
+	mu          sync.Mutex
+	prev        map[string]tunnelSnapshot
+	pendingPrev map[string]tunnelSnapshot
 }
 
 func NewTunnelStatusSource(
@@ -81,6 +82,10 @@ type tunnelConnMetricKey struct {
 }
 
 func (s *TunnelStatusSource) Poll(ctx context.Context) ([]model.LogEvent, []model.MetricSample, error) {
+	s.mu.Lock()
+	s.pendingPrev = nil
+	s.mu.Unlock()
+
 	if s.accountID == "" {
 		return nil, nil, nil
 	}
@@ -92,10 +97,14 @@ func (s *TunnelStatusSource) Poll(ctx context.Context) ([]model.LogEvent, []mode
 	if err := s.client.GetREST(ctx, path, q, &env); err != nil {
 		return nil, nil, err
 	}
+	if !env.Success {
+		return nil, nil, fmt.Errorf("cloudflare cfd_tunnel returned success=false")
+	}
 
 	var (
 		events  []model.LogEvent
 		metrics []model.MetricSample
+		pending = make(map[string]tunnelSnapshot)
 	)
 
 	s.mu.Lock()
@@ -113,7 +122,6 @@ func (s *TunnelStatusSource) Poll(ctx context.Context) ([]model.LogEvent, []mode
 			Labels: map[string]string{
 				"account":     s.accountID,
 				"tunnel_name": t.Name,
-				"status":      t.Status,
 			},
 			Value:     up,
 			Timestamp: now,
@@ -145,9 +153,12 @@ func (s *TunnelStatusSource) Poll(ctx context.Context) ([]model.LogEvent, []mode
 		}
 
 		cur := tunnelSnapshot{status: t.Status, connCount: len(t.Connections)}
-		prev, existed := s.prev[t.ID]
+		prev, existed := pending[t.ID]
+		if !existed {
+			prev, existed = s.prev[t.ID]
+		}
 		if !existed || prev != cur {
-			s.prev[t.ID] = cur
+			pending[t.ID] = cur
 
 			sev := "info"
 			if up == 0 {
@@ -179,5 +190,22 @@ func (s *TunnelStatusSource) Poll(ctx context.Context) ([]model.LogEvent, []mode
 		}
 	}
 
+	s.pendingPrev = pending
 	return events, metrics, nil
+}
+
+func (s *TunnelStatusSource) Commit(_ context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, snap := range s.pendingPrev {
+		s.prev[id] = snap
+	}
+	s.pendingPrev = nil
+	return nil
+}
+
+func (s *TunnelStatusSource) Discard() {
+	s.mu.Lock()
+	s.pendingPrev = nil
+	s.mu.Unlock()
 }

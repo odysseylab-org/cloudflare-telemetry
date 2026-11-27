@@ -3,10 +3,12 @@ package cloudflare
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,7 +17,7 @@ import (
 )
 
 // Client is a minimal, proxy-aware Cloudflare v4 REST + GraphQL API client.
-// It never includes the bearer token in error messages.
+// It never includes the bearer token in error messages and refuses unchecked redirects.
 type Client struct {
 	baseURL string
 	token   string
@@ -48,12 +50,17 @@ func NewClient(baseURL, token string, timeout time.Duration) *Client {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyFromEnvironment
+	transport.MaxIdleConnsPerHost = 16
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
 		http: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }
@@ -72,22 +79,47 @@ type restEnvelope[T any] struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"errors"`
-	Result T `json:"result"`
+	Result     T `json:"result"`
+	ResultInfo struct {
+		Page       int `json:"page"`
+		PerPage    int `json:"per_page"`
+		TotalPages int `json:"total_pages"`
+	} `json:"result_info"`
 }
 
-// DiscoverZones lists all active zones visible to the API token.
+// DiscoverZones lists all active zones visible to the API token, paginating across all pages.
 func (c *Client) DiscoverZones(ctx context.Context) ([]Zone, error) {
-	var env restEnvelope[[]Zone]
-	if err := c.GetREST(ctx, "/zones", url.Values{"status": {"active"}, "per_page": {"50"}}, &env); err != nil {
-		return nil, err
+	const (
+		perPage  = 50
+		maxPages = 20
+	)
+	var all []Zone
+	for page := 1; page <= maxPages; page++ {
+		var env restEnvelope[[]Zone]
+		q := url.Values{
+			"status":   {"active"},
+			"per_page": {strconv.Itoa(perPage)},
+			"page":     {strconv.Itoa(page)},
+		}
+		if err := c.GetREST(ctx, "/zones", q, &env); err != nil {
+			return nil, err
+		}
+		if !env.Success {
+			return nil, fmt.Errorf("cloudflare /zones returned success=false: %v", env.Errors)
+		}
+		all = append(all, env.Result...)
+		if env.ResultInfo.TotalPages > 0 {
+			if page >= env.ResultInfo.TotalPages {
+				break
+			}
+		} else if len(env.Result) < perPage {
+			break
+		}
 	}
-	if !env.Success {
-		return nil, fmt.Errorf("cloudflare /zones returned success=false: %v", env.Errors)
-	}
-	return env.Result, nil
+	return all, nil
 }
 
-// GetREST performs a GET request against a Cloudflare v4 REST path with 429/5xx retry.
+// GetREST performs a GET request against a Cloudflare v4 REST path with 408/429/5xx retry.
 func (c *Client) GetREST(ctx context.Context, path string, query url.Values, out any) error {
 	fullURL := c.baseURL + path
 	if len(query) > 0 {
@@ -124,7 +156,7 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 	if len(resp.Errors) > 0 {
 		msgs := make([]string, 0, len(resp.Errors))
 		for _, e := range resp.Errors {
-			msgs = append(msgs, e.Message)
+			msgs = append(msgs, c.redact(e.Message))
 		}
 		return fmt.Errorf("cloudflare graphql errors: %s", strings.Join(msgs, "; "))
 	}
@@ -185,6 +217,9 @@ func (c *Client) ProbeZoneCapabilities(ctx context.Context, zoneID string) (*Zon
 func (c *Client) doJSON(ctx context.Context, method, path, fullURL string, body []byte, out any) error {
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var bodyReader io.Reader
 		if body != nil {
 			bodyReader = bytes.NewReader(body)
@@ -195,7 +230,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, fullURL string, body 
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "cloudflare-telemetry/0.1.0")
+		req.Header.Set("User-Agent", "cloudflare-telemetry/0.2.0")
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -203,26 +238,37 @@ func (c *Client) doJSON(ctx context.Context, method, path, fullURL string, body 
 		resp, err := c.http.Do(req)
 		if err != nil {
 			if attempt < maxAttempts && ctx.Err() == nil {
-				sleepWithContext(ctx, time.Duration(attempt)*time.Second)
+				if sleepErr := sleepWithContext(ctx, jitterDelay(time.Duration(attempt)*time.Second)); sleepErr != nil {
+					return sleepErr
+				}
 				continue
 			}
-			return fmt.Errorf("cloudflare %s %s: %w", method, path, err)
+			return fmt.Errorf("cloudflare %s %s: %s", method, path, c.redact(err.Error()))
 		}
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-		resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
 		if readErr != nil {
+			if attempt < maxAttempts && ctx.Err() == nil {
+				if sleepErr := sleepWithContext(ctx, jitterDelay(time.Duration(attempt)*time.Second)); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
 			return fmt.Errorf("read cloudflare response %s %s: %w", method, path, readErr)
 		}
 
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			if attempt < maxAttempts {
-				wait := retryDelay(resp.Header.Get("Retry-After"), attempt)
-				sleepWithContext(ctx, wait)
+				wait := jitterDelay(retryDelay(resp.Header.Get("Retry-After"), attempt))
+				if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
+					return sleepErr
+				}
 				continue
 			}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			snippet := strings.TrimSpace(string(respBody))
+			snippet := strings.TrimSpace(c.redact(string(respBody)))
 			if len(snippet) > 500 {
 				snippet = snippet[:500] + "..."
 			}
@@ -243,18 +289,51 @@ func (c *Client) doJSON(ctx context.Context, method, path, fullURL string, body 
 	return fmt.Errorf("cloudflare %s %s: exhausted retries", method, path)
 }
 
+func (c *Client) redact(s string) string {
+	if c.token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, c.token, "[REDACTED]")
+}
+
 func retryDelay(retryAfter string, attempt int) time.Duration {
-	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 && secs <= 60 {
-		return time.Duration(secs) * time.Second
+	ra := strings.TrimSpace(retryAfter)
+	if ra != "" {
+		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+			if secs > 300 {
+				secs = 300
+			}
+			return time.Duration(secs) * time.Second
+		}
+		if t, err := http.ParseTime(ra); err == nil {
+			d := time.Until(t)
+			if d > 0 {
+				if d > 5*time.Minute {
+					d = 5 * time.Minute
+				}
+				return d
+			}
+		}
 	}
 	return time.Duration(attempt*attempt) * time.Second
 }
 
-func sleepWithContext(ctx context.Context, d time.Duration) {
+// jitterDelay applies ±25% jitter to retry delays to prevent thundering herds.
+func jitterDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	factor := 0.75 + rand.Float64()*0.5
+	return time.Duration(float64(base) * factor)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-t.C:
+		return nil
 	}
 }

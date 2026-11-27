@@ -1,11 +1,9 @@
 package sinks
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -18,10 +16,13 @@ import (
 
 // LokiSink pushes normalized log events to Grafana Loki via /loki/api/v1/push.
 type LokiSink struct {
-	endpoint string
-	labels   map[string]string
-	tenantID string
-	client   *http.Client
+	endpoint       string
+	labels         map[string]string
+	tenantID       string
+	client         *http.Client
+	maxBatchSize   int
+	maxAttempts    int
+	retryBaseDelay time.Duration
 }
 
 // NewLokiSink creates a native Loki JSON push sink.
@@ -42,10 +43,13 @@ func NewLokiSink(cfg config.LokiSinkConfig, client *http.Client) *LokiSink {
 		labels["job"] = "cloudflare"
 	}
 	return &LokiSink{
-		endpoint: endpoint,
-		labels:   labels,
-		tenantID: strings.TrimSpace(cfg.TenantID),
-		client:   client,
+		endpoint:       endpoint,
+		labels:         labels,
+		tenantID:       strings.TrimSpace(cfg.TenantID),
+		client:         client,
+		maxBatchSize:   defaultMaxBatchSize,
+		maxAttempts:    defaultMaxAttempts,
+		retryBaseDelay: defaultRetryBaseDelay,
 	}
 }
 
@@ -74,12 +78,42 @@ type lokiStream struct {
 }
 
 // WriteLogs groups events by low-cardinality stream labels, sorts entries
-// chronologically per stream, and pushes them to Loki.
+// chronologically per stream, and pushes them to Loki in bounded batches with retry.
 func (s *LokiSink) WriteLogs(ctx context.Context, events []model.LogEvent) error {
 	if len(events) == 0 || s.endpoint == "" {
 		return nil
 	}
 
+	batchSize := s.maxBatchSize
+	if batchSize <= 0 {
+		batchSize = defaultMaxBatchSize
+	}
+
+	now := time.Now().UTC()
+	ordered := make([]model.LogEvent, len(events))
+	copy(ordered, events)
+	for i := range ordered {
+		if ordered[i].Timestamp.IsZero() {
+			ordered[i].Timestamp = now
+		}
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].Timestamp.Before(ordered[j].Timestamp)
+	})
+
+	for start := 0; start < len(ordered); start += batchSize {
+		end := start + batchSize
+		if end > len(ordered) {
+			end = len(ordered)
+		}
+		if err := s.pushBatch(ctx, ordered[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *LokiSink) pushBatch(ctx context.Context, events []model.LogEvent) error {
 	buckets := make(map[string]*lokiStreamBucket)
 	streamKeys := make([]string, 0)
 
@@ -140,27 +174,12 @@ func (s *LokiSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 		return fmt.Errorf("marshal loki push request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("create loki request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	var headers map[string]string
 	if s.tenantID != "" {
-		req.Header.Set("X-Scope-OrgID", s.tenantID)
+		headers = map[string]string{"X-Scope-OrgID": s.tenantID}
 	}
 
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("post loki %s: %w", s.endpoint, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("loki %s returned status %d: %s", s.endpoint, resp.StatusCode, strings.TrimSpace(string(errBody)))
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return nil
+	return postJSONWithRetry(ctx, s.client, "loki", s.endpoint, headers, payload, s.maxAttempts, s.retryBaseDelay)
 }
 
 func formatLokiLine(ev model.LogEvent, ts time.Time) (string, error) {

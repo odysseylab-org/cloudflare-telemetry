@@ -65,15 +65,19 @@ type firewallEventsResponse struct {
 // FirewallEventsSource polls Cloudflare GraphQL firewallEventsAdaptive (Free+)
 // and emits normalized firewall log events plus WAF counter deltas.
 type FirewallEventsSource struct {
-	client *cloudflare.Client
-	store  checkpoint.Store
-	zones  []config.ZoneConfig
-	cfg    config.EventSourceConfig
-	logger *slog.Logger
-	now    func() time.Time
+	client      *cloudflare.Client
+	store       checkpoint.Store
+	zones       []config.ZoneConfig
+	cfg         config.EventSourceConfig
+	logger      *slog.Logger
+	now         func() time.Time
+	hostLimiter *hostLimiter
 
-	mu   sync.Mutex
-	seen map[string]time.Time
+	mu                 sync.Mutex
+	seen               map[string]time.Time
+	pendingCheckpoints []pendingCheckpoint
+	pendingSeen        map[string]time.Time
+	pendingNow         time.Time
 }
 
 func NewFirewallEventsSource(
@@ -92,14 +96,18 @@ func NewFirewallEventsSource(
 	if cfg.InitialLookback <= 0 {
 		cfg.InitialLookback = 24 * time.Hour
 	}
+	if cfg.MaxHosts <= 0 {
+		cfg.MaxHosts = config.DefaultMaxHosts
+	}
 	return &FirewallEventsSource{
-		client: client,
-		store:  store,
-		zones:  zones,
-		cfg:    cfg,
-		logger: logger,
-		now:    time.Now,
-		seen:   make(map[string]time.Time),
+		client:      client,
+		store:       store,
+		zones:       zones,
+		cfg:         cfg,
+		logger:      logger,
+		now:         time.Now,
+		hostLimiter: newHostLimiter(cfg.MaxHosts),
+		seen:        make(map[string]time.Time),
 	}
 }
 
@@ -115,17 +123,24 @@ type wafMetricKey struct {
 }
 
 func (s *FirewallEventsSource) Poll(ctx context.Context) ([]model.LogEvent, []model.MetricSample, error) {
-	now := s.now().UTC()
-	var (
-		events  []model.LogEvent
-		metrics []model.MetricSample
-		counts  = make(map[wafMetricKey]float64)
-		firstErr error
-	)
-
 	s.mu.Lock()
-	pruneSeen(s.seen, now.Add(-24*time.Hour), 50000)
+	s.pendingCheckpoints = nil
+	s.pendingSeen = nil
+	s.pendingNow = time.Time{}
 	s.mu.Unlock()
+	s.hostLimiter.Discard()
+
+	now := s.now().UTC()
+	cutoff := now.Add(-24 * time.Hour)
+	var (
+		events         []model.LogEvent
+		metrics        []model.MetricSample
+		rawCounts      = make(map[wafMetricKey]float64)
+		pollHostCounts = make(map[string]float64)
+		batchSeen      = make(map[string]time.Time)
+		pendingCP      []pendingCheckpoint
+		firstErr       error
+	)
 
 	for _, z := range s.zones {
 		cpKey := fmt.Sprintf("firewall:%s", z.ID)
@@ -149,19 +164,28 @@ func (s *FirewallEventsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 			continue
 		}
 
-		var maxTS time.Time
+		var (
+			maxTS       time.Time
+			rawMaxTS    time.Time
+			rawRowCount int
+		)
+		s.mu.Lock()
 		for _, zoneData := range resp.Viewer.Zones {
 			for _, row := range zoneData.FirewallEventsAdaptive {
-				dedupeKey := row.RayName + "|" + row.Datetime
+				rawRowCount++
 				ts := parseTime(row.Datetime, now)
+				if ts.After(rawMaxTS) {
+					rawMaxTS = ts
+				}
+				dedupeKey := row.RayName + "|" + row.Datetime
 
-				s.mu.Lock()
-				if _, dup := s.seen[dedupeKey]; dup {
-					s.mu.Unlock()
+				if _, dup := batchSeen[dedupeKey]; dup {
 					continue
 				}
-				s.seen[dedupeKey] = now
-				s.mu.Unlock()
+				if seenAt, dup := s.seen[dedupeKey]; dup && !seenAt.Before(cutoff) {
+					continue
+				}
+				batchSeen[dedupeKey] = now
 
 				if ts.After(maxTS) {
 					maxTS = ts
@@ -182,15 +206,15 @@ func (s *FirewallEventsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 					Severity:  sev,
 					Message:   msg,
 					Attributes: map[string]any{
-						"client.ip":       row.ClientIP,
-						"client.country":  row.ClientCountryName,
-						"client.asn":      row.ClientAsn,
-						"http.host":       row.ClientRequestHTTPHost,
-						"http.method":     row.ClientRequestHTTPMethodName,
-						"http.path":       row.ClientRequestPath,
-						"http.user_agent": row.UserAgent,
-						"security.action": row.Action,
-						"security.source": row.Source,
+						"client.ip":        row.ClientIP,
+						"client.country":   row.ClientCountryName,
+						"client.asn":       row.ClientAsn,
+						"http.host":        row.ClientRequestHTTPHost,
+						"http.method":      row.ClientRequestHTTPMethodName,
+						"http.path":        row.ClientRequestPath,
+						"http.user_agent":  row.UserAgent,
+						"security.action":  row.Action,
+						"security.source":  row.Source,
 						"security.rule_id": row.RuleID,
 					},
 				})
@@ -202,39 +226,105 @@ func (s *FirewallEventsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 					action:  row.Action,
 					source:  row.Source,
 				}
-				counts[mk]++
+				rawCounts[mk]++
+				pollHostCounts[row.ClientRequestHTTPHost]++
 			}
+		}
+		s.mu.Unlock()
+
+		if rawRowCount >= s.cfg.Limit {
+			s.logger.Warn("firewall_events reached query limit; events in this window may be truncated",
+				"zone", z.Name, "limit", s.cfg.Limit, "rows", rawRowCount)
 		}
 
 		if !maxTS.IsZero() {
-			if err := s.store.Set(ctx, cpKey, maxTS); err != nil {
-				s.logger.Warn("failed to persist firewall checkpoint", "zone", z.Name, "error", err)
-			}
+			pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: maxTS})
+		} else if !rawMaxTS.IsZero() {
+			// All returned rows were already seen; hold watermark at rawMaxTS instead of jumping ahead.
+			pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: rawMaxTS})
 		} else if safeAdvance := now.Add(-time.Minute); safeAdvance.After(since) {
-			if err := s.store.Set(ctx, cpKey, safeAdvance); err != nil {
-				s.logger.Warn("failed to advance idle firewall checkpoint", "zone", z.Name, "error", err)
-			}
+			pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: safeAdvance})
 		}
 	}
 
-	for mk, v := range counts {
-		metrics = append(metrics, model.MetricSample{
-			Name: "cloudflare_zone_waf_events_total",
-			Help: "Total Cloudflare WAF and firewall events.",
-			Type: model.MetricCounter,
-			Labels: map[string]string{
-				"zone":      mk.zone,
-				"http_host": mk.host,
-				"country":   mk.country,
-				"action":    mk.action,
-				"source":    mk.source,
-			},
-			Value:     v,
-			Timestamp: now,
-		})
+	if len(rawCounts) > 0 {
+		hostMap := s.hostLimiter.StageResolve(pollHostCounts)
+		counts := make(map[wafMetricKey]float64, len(rawCounts))
+		for mk, v := range rawCounts {
+			mk.host = hostMap[mk.host]
+			counts[mk] += v
+		}
+		metrics = make([]model.MetricSample, 0, len(counts))
+		for mk, v := range counts {
+			metrics = append(metrics, model.MetricSample{
+				Name: "cloudflare_zone_waf_events_total",
+				Help: "Total Cloudflare WAF and firewall events.",
+				Type: model.MetricCounter,
+				Labels: map[string]string{
+					"zone":      mk.zone,
+					"http_host": mk.host,
+					"country":   mk.country,
+					"action":    mk.action,
+					"source":    mk.source,
+				},
+				Value:     v,
+				Timestamp: now,
+			})
+		}
 	}
 
+	s.mu.Lock()
+	s.pendingCheckpoints = pendingCP
+	s.pendingSeen = batchSeen
+	s.pendingNow = now
+	s.mu.Unlock()
+
 	return events, metrics, firstErr
+}
+
+func (s *FirewallEventsSource) Commit(ctx context.Context) error {
+	s.mu.Lock()
+	cps := s.pendingCheckpoints
+	seenBatch := s.pendingSeen
+	commitNow := s.pendingNow
+	s.pendingCheckpoints = nil
+	s.pendingSeen = nil
+	s.pendingNow = time.Time{}
+	if !commitNow.IsZero() {
+		pruneSeen(s.seen, commitNow.Add(-24*time.Hour), 50000)
+	}
+	for k, ts := range seenBatch {
+		s.seen[k] = ts
+	}
+	s.mu.Unlock()
+
+	s.hostLimiter.Commit()
+
+	if len(cps) == 0 {
+		return nil
+	}
+	updates := make(map[string]time.Time, len(cps))
+	for _, cp := range cps {
+		updates[cp.key] = cp.ts
+	}
+	if err := checkpoint.SetMany(ctx, s.store, updates); err != nil {
+		s.logger.Warn("failed to persist firewall checkpoints", "count", len(updates), "error", err)
+		return fmt.Errorf("firewall checkpoints: %w", err)
+	}
+	return nil
+}
+
+func (s *FirewallEventsSource) CommitHosts() {
+	s.hostLimiter.Commit()
+}
+
+func (s *FirewallEventsSource) Discard() {
+	s.mu.Lock()
+	s.pendingCheckpoints = nil
+	s.pendingSeen = nil
+	s.pendingNow = time.Time{}
+	s.mu.Unlock()
+	s.hostLimiter.Discard()
 }
 
 func firewallSeverity(action string) string {
