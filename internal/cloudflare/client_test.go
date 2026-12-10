@@ -11,13 +11,17 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 )
 
 func TestDiscoverZones(t *testing.T) {
 	t.Parallel()
 	const token = "cf-discover-token"
+	var gotUA string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
 		if r.Method != http.MethodGet || r.URL.Path != "/zones" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -38,9 +42,13 @@ func TestDiscoverZones(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, token, 5*time.Second)
+	c.SetVersion("v0.3.0")
 	zones, err := c.DiscoverZones(context.Background())
 	if err != nil {
 		t.Fatalf("DiscoverZones: %v", err)
+	}
+	if gotUA != "cloudflare-telemetry/v0.3.0" {
+		t.Errorf("User-Agent = %q, want cloudflare-telemetry/v0.3.0", gotUA)
 	}
 	if len(zones) != 2 {
 		t.Fatalf("expected 2 zones, got %d", len(zones))
@@ -120,14 +128,14 @@ func TestProbeZoneCapabilities(t *testing.T) {
 	}
 }
 
-func TestGraphQLErrorAggregation(t *testing.T) {
+func TestGraphQLErrorAggregationAndTypedError(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": nil,
 			"errors": []map[string]any{
 				{"message": "field foo not found"},
-				{"message": "zone not authorized"},
+				{"message": "zone not authorized", "extensions": map[string]any{"code": "authz"}},
 			},
 		})
 	}))
@@ -141,6 +149,13 @@ func TestGraphQLErrorAggregation(t *testing.T) {
 	want := "cloudflare graphql errors: field foo not found; zone not authorized"
 	if err.Error() != want {
 		t.Fatalf("err = %q, want %q", err.Error(), want)
+	}
+	var gqlErr *GraphQLResponseError
+	if !errors.As(err, &gqlErr) {
+		t.Fatalf("expected *GraphQLResponseError, got %T", err)
+	}
+	if !IsAuthOrPlanError(err) {
+		t.Errorf("expected IsAuthOrPlanError=true for GraphQL authz error")
 	}
 }
 
@@ -176,6 +191,26 @@ func TestRetryOnHTTP429RetryAfter(t *testing.T) {
 	}
 }
 
+func TestLongRetryAfterReturnsRateLimitError(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("quota exceeded"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", 5*time.Second)
+	_, err := c.DiscoverZones(context.Background())
+	var rlErr *httpclient.RateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected *httpclient.RateLimitError, got %T: %v", err, err)
+	}
+	if rlErr.RetryAfter != 90*time.Second {
+		t.Errorf("RetryAfter = %v, want 90s", rlErr.RetryAfter)
+	}
+}
+
 func TestRetryOnHTTP500(t *testing.T) {
 	t.Parallel()
 	var attempts atomic.Int32
@@ -207,30 +242,7 @@ func TestRetryOnHTTP500(t *testing.T) {
 	}
 }
 
-func TestRetryDelay(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		header  string
-		attempt int
-		want    time.Duration
-	}{
-		{"5", 1, 5 * time.Second},
-		{" 12 ", 2, 12 * time.Second},
-		{"0", 1, 1 * time.Second},
-		{"61", 2, 61 * time.Second},
-		{"400", 2, 300 * time.Second},
-		{"invalid", 2, 4 * time.Second},
-		{"", 1, 1 * time.Second},
-		{"", 2, 4 * time.Second},
-	}
-	for _, tc := range cases {
-		if got := retryDelay(tc.header, tc.attempt); got != tc.want {
-			t.Errorf("retryDelay(%q, %d) = %v, want %v", tc.header, tc.attempt, got, tc.want)
-		}
-	}
-}
-
-func TestIsAuthOrPlanError(t *testing.T) {
+func TestIsAuthOrPlanErrorAndPermissionHints(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name string
@@ -240,6 +252,11 @@ func TestIsAuthOrPlanError(t *testing.T) {
 		{"401", &APIError{StatusCode: http.StatusUnauthorized, Method: "GET", Path: "/zones"}, true},
 		{"403", &APIError{StatusCode: http.StatusForbidden, Method: "POST", Path: "/graphql"}, true},
 		{"wrapped 403", fmt.Errorf("probe failed: %w", &APIError{StatusCode: http.StatusForbidden}), true},
+		{"gql ext authz", &GraphQLResponseError{Errors: []GraphQLError{{Message: "denied", Extensions: map[string]any{"code": "authz"}}}}, true},
+		{"gql ext forbidden", &GraphQLResponseError{Errors: []GraphQLError{{Message: "denied", Extensions: map[string]any{"code": "FORBIDDEN"}}}}, true},
+		{"gql msg permission", &GraphQLResponseError{Errors: []GraphQLError{{Message: "user does not have permission to access this zone"}}}, true},
+		{"gql msg plan", &GraphQLResponseError{Errors: []GraphQLError{{Message: "dataset not available on your plan"}}}, true},
+		{"gql other", &GraphQLResponseError{Errors: []GraphQLError{{Message: "syntax error"}}}, false},
 		{"500", &APIError{StatusCode: http.StatusInternalServerError, Method: "GET", Path: "/zones"}, false},
 		{"429", &APIError{StatusCode: http.StatusTooManyRequests, Method: "GET", Path: "/zones"}, false},
 		{"plain error", errors.New("boom"), false},
@@ -252,30 +269,50 @@ func TestIsAuthOrPlanError(t *testing.T) {
 			}
 		})
 	}
+
+	if got := RequiredPermissionHint("firewall_events"); got != "Zone -> Analytics -> Read" {
+		t.Errorf("hint firewall_events = %q", got)
+	}
+	if got := RequiredPermissionHint("tunnel_status"); got != "Account -> Cloudflare One Connector: cloudflared -> Read" {
+		t.Errorf("hint tunnel_status = %q", got)
+	}
+	if got := RequiredPermissionHint("access_requests"); got != "Account -> Access: Audit Logs -> Read" {
+		t.Errorf("hint access_requests = %q", got)
+	}
+	if got := RequiredPermissionHint("audit_logs"); got != "Account -> Audit Logs -> Read" {
+		t.Errorf("hint audit_logs = %q", got)
+	}
 }
 
-func TestTokenNeverLeakedInErrors(t *testing.T) {
+func TestTokenNeverLeakedInErrorsAndCFRayCaptured(t *testing.T) {
 	t.Parallel()
 	const secretToken = "cf-super-secret-bearer-token-987654321"
+	const extraSecret = "other-shared-secret-value-12345"
 
-	t.Run("http 401", func(t *testing.T) {
+	t.Run("http 401 with cf-ray", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("CF-Ray", "8f12ab34cd56ef78-IAD")
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`))
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":10000,"message":"Authentication error ` + extraSecret + `"}]}`))
 		}))
 		defer srv.Close()
 
 		c := NewClient(srv.URL, secretToken, 5*time.Second)
+		c.SetRedactor(httpclient.NewRedactor(extraSecret))
 		_, err := c.DiscoverZones(context.Background())
 		if err == nil {
 			t.Fatal("expected error")
 		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.CFRay != "8f12ab34cd56ef78-IAD" {
+			t.Fatalf("expected APIError with CF-Ray, got %v", err)
+		}
 		if !IsAuthOrPlanError(err) {
 			t.Errorf("expected IsAuthOrPlanError=true, got false for %v", err)
 		}
-		if strings.Contains(err.Error(), secretToken) {
-			t.Fatalf("secret token leaked in 401 error: %s", err.Error())
+		if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), extraSecret) {
+			t.Fatalf("secret leaked in 401 error: %s", err.Error())
 		}
 	})
 
@@ -306,8 +343,6 @@ func TestTokenNeverLeakedInErrors(t *testing.T) {
 		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if attempts.Add(1) == 1 {
-				// Cancel context after first 500 so retry sleep returns immediately,
-				// then attempt 2 fails with context.Canceled.
 				cancel()
 			}
 			w.WriteHeader(http.StatusInternalServerError)
@@ -346,7 +381,7 @@ func TestTokenNeverLeakedInErrors(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"errors": []map[string]any{{"message": "query error"}},
+				"errors": []map[string]any{{"message": "query error " + secretToken}},
 			})
 		}))
 		defer srv.Close()

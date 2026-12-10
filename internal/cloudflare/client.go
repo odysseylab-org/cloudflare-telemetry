@@ -3,66 +3,165 @@ package cloudflare
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 )
 
-// Client is a minimal, proxy-aware Cloudflare v4 REST + GraphQL API client.
-// It never includes the bearer token in error messages and refuses unchecked redirects.
+// Client is a stateless, proxy-aware Cloudflare v4 REST + GraphQL API client.
+// It delegates transport, retry, and redaction to internal/httpclient.
 type Client struct {
 	baseURL string
 	token   string
 	http    *http.Client
+
+	mu       sync.RWMutex
+	version  string
+	redactor *httpclient.Redactor
 }
 
+// APIError represents a non-2xx HTTP response from Cloudflare.
 type APIError struct {
 	StatusCode int
 	Method     string
 	Path       string
+	CFRay      string
 	Body       string
 }
 
 func (e *APIError) Error() string {
+	if e.CFRay != "" {
+		return fmt.Sprintf("cloudflare %s %s failed (HTTP %d, cf-ray=%s): %s", e.Method, e.Path, e.StatusCode, e.CFRay, e.Body)
+	}
 	return fmt.Sprintf("cloudflare %s %s failed (HTTP %d): %s", e.Method, e.Path, e.StatusCode, e.Body)
 }
 
-// IsAuthOrPlanError returns true for HTTP 401/403 responses indicating missing token permissions or plan limits.
+// GraphQLError represents a single error entry returned in a GraphQL payload.
+type GraphQLError struct {
+	Message    string         `json:"message"`
+	Path       []any          `json:"path,omitempty"`
+	Extensions map[string]any `json:"extensions,omitempty"`
+}
+
+// GraphQLResponseError wraps one or more GraphQL-level errors returned with HTTP 200.
+type GraphQLResponseError struct {
+	Errors []GraphQLError
+}
+
+func (e *GraphQLResponseError) Error() string {
+	msgs := make([]string, 0, len(e.Errors))
+	for _, ge := range e.Errors {
+		msgs = append(msgs, ge.Message)
+	}
+	return fmt.Sprintf("cloudflare graphql errors: %s", strings.Join(msgs, "; "))
+}
+
+// IsAuthOrPlanError returns true for HTTP 401/403 API responses or GraphQL
+// authorization/plan errors indicating missing token permissions or plan limits.
 func IsAuthOrPlanError(err error) bool {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden
 	}
+	var gqlErr *GraphQLResponseError
+	if errors.As(err, &gqlErr) {
+		for _, ge := range gqlErr.Errors {
+			if code, ok := ge.Extensions["code"].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(code)) {
+				case "authz", "forbidden", "unauthorized", "unauthenticated":
+					return true
+				}
+			}
+			msg := strings.ToLower(ge.Message)
+			if strings.Contains(msg, "not authorized") ||
+				strings.Contains(msg, "does not have permission") ||
+				strings.Contains(msg, "not available on your plan") {
+				return true
+			}
+		}
+	}
 	return false
 }
 
+// RequiredPermissionHint maps a source name to the exact minimal Cloudflare API
+// token permission documented in README.md.
+func RequiredPermissionHint(source string) string {
+	switch source {
+	case "firewall_events", "http_groups", "dns_analytics", "http_1m":
+		return "Zone -> Analytics -> Read"
+	case "audit_logs":
+		return "Account -> Audit Logs -> Read"
+	case "access_requests":
+		return "Account -> Access: Audit Logs -> Read"
+	case "tunnel_status":
+		return "Account -> Cloudflare One Connector: cloudflared -> Read"
+	case "zones":
+		return "Zone -> Zone -> Read"
+	default:
+		return ""
+	}
+}
+
+// NewClient creates a stateless Cloudflare client using the shared HTTP transport.
 func NewClient(baseURL, token string, timeout time.Duration) *Client {
 	if baseURL == "" {
 		baseURL = "https://api.cloudflare.com/client/v4"
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
-	transport.MaxIdleConnsPerHost = 16
-	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		token:   token,
-		http: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		token:    token,
+		http:     httpclient.NewClient(httpclient.ClientOptions{Timeout: timeout}),
+		version:  "dev",
+		redactor: httpclient.NewRedactor(token),
 	}
+}
+
+// SetVersion configures the build version sent in the User-Agent header.
+func (c *Client) SetVersion(version string) {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return
+	}
+	c.mu.Lock()
+	c.version = v
+	c.mu.Unlock()
+}
+
+// SetRedactor attaches a shared credential redactor and registers the client's bearer token.
+func (c *Client) SetRedactor(r *httpclient.Redactor) {
+	if r == nil {
+		return
+	}
+	r.Add(c.token)
+	c.mu.Lock()
+	c.redactor = r
+	c.mu.Unlock()
+}
+
+func (c *Client) userAgent() string {
+	c.mu.RLock()
+	v := c.version
+	c.mu.RUnlock()
+	if v == "" {
+		v = "dev"
+	}
+	return "cloudflare-telemetry/" + v
+}
+
+func (c *Client) currentRedactor() *httpclient.Redactor {
+	c.mu.RLock()
+	r := c.redactor
+	c.mu.RUnlock()
+	return r
 }
 
 type Zone struct {
@@ -133,11 +232,6 @@ type graphQLRequest struct {
 	Variables map[string]any `json:"variables,omitempty"`
 }
 
-type GraphQLError struct {
-	Message string `json:"message"`
-	Path    []any  `json:"path,omitempty"`
-}
-
 type GraphQLResponse struct {
 	Data   json.RawMessage `json:"data"`
 	Errors []GraphQLError  `json:"errors"`
@@ -154,11 +248,13 @@ func (c *Client) GraphQL(ctx context.Context, query string, variables map[string
 		return err
 	}
 	if len(resp.Errors) > 0 {
-		msgs := make([]string, 0, len(resp.Errors))
-		for _, e := range resp.Errors {
-			msgs = append(msgs, c.redact(e.Message))
+		redactor := c.currentRedactor()
+		sanitized := make([]GraphQLError, len(resp.Errors))
+		for i, ge := range resp.Errors {
+			ge.Message = redactor.RedactString(ge.Message)
+			sanitized[i] = ge
 		}
-		return fmt.Errorf("cloudflare graphql errors: %s", strings.Join(msgs, "; "))
+		return &GraphQLResponseError{Errors: sanitized}
 	}
 	if out != nil && len(resp.Data) > 0 {
 		if err := json.Unmarshal(resp.Data, out); err != nil {
@@ -215,125 +311,48 @@ func (c *Client) ProbeZoneCapabilities(ctx context.Context, zoneID string) (*Zon
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path, fullURL string, body []byte, out any) error {
-	const maxAttempts = 3
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	ua := c.userAgent()
+	redactor := c.currentRedactor()
+
+	respBody, _, _, err := httpclient.Do(ctx, c.http, func(reqCtx context.Context) (*http.Request, error) {
 		var bodyReader io.Reader
 		if body != nil {
 			bodyReader = bytes.NewReader(body)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
-		if err != nil {
-			return err
+		req, reqErr := http.NewRequestWithContext(reqCtx, method, fullURL, bodyReader)
+		if reqErr != nil {
+			return nil, reqErr
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "cloudflare-telemetry/0.2.0")
+		req.Header.Set("User-Agent", ua)
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-
-		resp, err := c.http.Do(req)
-		if err != nil {
-			if attempt < maxAttempts && ctx.Err() == nil {
-				if sleepErr := sleepWithContext(ctx, jitterDelay(time.Duration(attempt)*time.Second)); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-			return fmt.Errorf("cloudflare %s %s: %s", method, path, c.redact(err.Error()))
+		return req, nil
+	}, httpclient.RetryConfig{}, redactor)
+	if err != nil {
+		var rlErr *httpclient.RateLimitError
+		if errors.As(err, &rlErr) {
+			return rlErr
 		}
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			if attempt < maxAttempts && ctx.Err() == nil {
-				if sleepErr := sleepWithContext(ctx, jitterDelay(time.Duration(attempt)*time.Second)); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-			return fmt.Errorf("read cloudflare response %s %s: %w", method, path, readErr)
-		}
-
-		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			if attempt < maxAttempts {
-				wait := jitterDelay(retryDelay(resp.Header.Get("Retry-After"), attempt))
-				if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			snippet := strings.TrimSpace(c.redact(string(respBody)))
-			if len(snippet) > 500 {
-				snippet = snippet[:500] + "..."
-			}
+		var httpErr *httpclient.HTTPError
+		if errors.As(err, &httpErr) {
 			return &APIError{
-				StatusCode: resp.StatusCode,
+				StatusCode: httpErr.StatusCode,
 				Method:     method,
 				Path:       path,
-				Body:       snippet,
+				CFRay:      httpErr.RespHeaders.Get("CF-Ray"),
+				Body:       httpErr.Body,
 			}
 		}
-		if out != nil {
-			if err := json.Unmarshal(respBody, out); err != nil {
-				return fmt.Errorf("decode cloudflare %s %s: %w", method, path, err)
-			}
-		}
-		return nil
+		return fmt.Errorf("cloudflare %s %s: %w", method, path, err)
 	}
-	return fmt.Errorf("cloudflare %s %s: exhausted retries", method, path)
-}
 
-func (c *Client) redact(s string) string {
-	if c.token == "" {
-		return s
-	}
-	return strings.ReplaceAll(s, c.token, "[REDACTED]")
-}
-
-func retryDelay(retryAfter string, attempt int) time.Duration {
-	ra := strings.TrimSpace(retryAfter)
-	if ra != "" {
-		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
-			if secs > 300 {
-				secs = 300
-			}
-			return time.Duration(secs) * time.Second
-		}
-		if t, err := http.ParseTime(ra); err == nil {
-			d := time.Until(t)
-			if d > 0 {
-				if d > 5*time.Minute {
-					d = 5 * time.Minute
-				}
-				return d
-			}
+	if out != nil {
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return fmt.Errorf("decode cloudflare %s %s: %w", method, path, err)
 		}
 	}
-	return time.Duration(attempt*attempt) * time.Second
-}
-
-// jitterDelay applies ±25% jitter to retry delays to prevent thundering herds.
-func jitterDelay(base time.Duration) time.Duration {
-	if base <= 0 {
-		return base
-	}
-	factor := 0.75 + rand.Float64()*0.5
-	return time.Duration(float64(base) * factor)
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
+	return nil
 }
