@@ -1,6 +1,7 @@
 package model
 
 import (
+	"net"
 	"strings"
 	"time"
 )
@@ -52,4 +53,34 @@ func NormalizeRayID(raw string) string {
 		s = s[:idx]
 	}
 	return strings.ToLower(s)
+}
+
+// CanonicalizeHTTPHost normalizes an HTTP host header value for Prometheus
+// metric labels: it trims whitespace, lowercases, strips default :80/:443 ports
+// (emitting bare IPv6 addresses without brackets when a default port is stripped),
+// preserves non-default ports, and trims trailing DNS root dots from the host.
+func CanonicalizeHTTPHost(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err == nil {
+		host = strings.TrimRight(host, ".")
+		if host == "" {
+			return ""
+		}
+		if port == "80" || port == "443" {
+			return host
+		}
+		return net.JoinHostPort(host, port)
+	}
+	// No valid host:port split; strip brackets if bare bracketed IPv6, and trim trailing dots.
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		inner := s[1 : len(s)-1]
+		if ip := net.ParseIP(inner); ip != nil {
+			return inner
+		}
+	}
+	return strings.TrimRight(s, ".")
 }
