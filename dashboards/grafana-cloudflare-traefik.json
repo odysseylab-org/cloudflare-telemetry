@@ -959,7 +959,7 @@
       "id": 16,
       "type": "logs",
       "title": "WAF blocked / challenged events",
-      "description": "Cloudflare firewall/WAF events (ray_id, client_ip, country, asn, host, method, path, action, source, rule_id, user_agent).",
+      "description": "Cloudflare firewall/WAF events (ray_id, client_ip, client_country, client_asn, http_host, http_method, http_path, http_user_agent, security_action, security_source, security_rule_id).",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -970,7 +970,7 @@
             "type": "loki",
             "uid": "loki"
           },
-          "expr": "{job=\"cloudflare\", dataset=\"firewall\"} | json | host =~ \"$host_filter\"",
+          "expr": "{job=\"cloudflare\", dataset=\"firewall\"} | json | http_host =~ \"$host_filter\"",
           "queryType": "range",
           "refId": "A"
         }
@@ -996,7 +996,7 @@
       "id": 17,
       "type": "logs",
       "title": "Cloudflare Access auth events",
-      "description": "Cloudflare Access authentication decisions (ray_id, email, allowed, app_uid, client_ip, country).",
+      "description": "Cloudflare Access authentication decisions (ray_id, user_email, access_allowed, access_app_uid, client_ip, client_country).",
       "datasource": {
         "type": "loki",
         "uid": "loki"
@@ -1033,7 +1033,7 @@
       "id": 18,
       "type": "logs",
       "title": "Cloudflare account audit logs",
-      "description": "Cloudflare account administrative and configuration changes (action, interface, actor_email, resource_type, resource_id).",
+      "description": "Cloudflare account administrative and configuration changes (audit_action, audit_interface, actor_email, resource_type, resource_id).",
       "datasource": {
         "type": "loki",
         "uid": "loki"
