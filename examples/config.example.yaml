@@ -1,20 +1,26 @@
-# cloudflare-telemetry example configuration
+# cloudflare-telemetry example configuration (v0.3.0)
 #
-# Environment variables in ${VAR} format are automatically expanded at load time.
-# Defaults below are tuned for Cloudflare Free-tier accounts + Zero Trust / Tunnel.
+# String placeholders inside active sections support:
+#   ${VAR}             - required environment variable (fails -validate if unset or empty)
+#   ${VAR:-default}    - environment variable with fallback default
+#   ${file:/path}      - read trimmed secret from regular file <= 64 KiB (follows symlinks)
+#   $$                 - literal '$' character (unbraced $VAR is left literal)
+# Non-string fields (bool, int, durations) must use literal YAML values.
+# Unknown YAML keys are rejected strictly during -validate and startup.
 
 cloudflare:
-  # Scoped Cloudflare API token (see README.md for minimal read-only permissions)
+  # Scoped Cloudflare API token (see README.md for minimal read-only permissions).
+  # In read-only containers you can also mount a secret file: "${file:/run/secrets/cf_token}"
   api_token: "${CLOUDFLARE_API_TOKEN}"
 
-  # Required for account-level sources: access_requests, audit_logs, tunnel_status
+  # Required when any account-level source (access_requests, audit_logs, tunnel_status) is enabled.
   account_id: "${CLOUDFLARE_ACCOUNT_ID}"
 
-  # Optional: explicit list of zones to poll.
-  # If omitted, zones accessible to the API token are auto-discovered at startup.
-  zones:
-    - id: "${CLOUDFLARE_ZONE_ID}"
-      name: "example.com"
+  # Optional: explicit list of zones to poll (both id and name must be non-empty and unique).
+  # Leave commented out to auto-discover all active zones visible to the API token at startup.
+  # zones:
+  #   - id: "${CLOUDFLARE_ZONE_ID}"
+  #     name: "example.com"
 
   # Override only for testing or private proxies
   # base_url: "https://api.cloudflare.com/client/v4"
@@ -28,17 +34,22 @@ sources:
     interval: 2m
     initial_lookback: 24h
     limit: 1000
-    max_hosts: 50  # caps distinct http_host labels in Prometheus metrics (overflow -> _other_); logs keep exact http.host
+    max_hosts: 50  # caps distinct canonicalized http_host labels in Prometheus (overflow -> _other_); logs keep exact http.host
+    # allow_hosts:
+    #   - "app.example.com"
+    #   - "api.example.com"
 
   # Zone-level HTTP traffic aggregates (GraphQL httpRequestsAdaptiveGroups — Free+)
-  # Queries settled non-overlapping windows [watermark, now - lag].
+  # Queries settled non-overlapping windows [watermark, now - lag).
   # Emits: cloudflare_zone_requests_total
   http_groups:
     enabled: true
     interval: 2m
     lag: 2m
     limit: 1000
-    max_hosts: 50  # caps distinct http_host labels in Prometheus metrics (overflow -> _other_)
+    max_hosts: 50  # caps distinct canonicalized http_host labels in Prometheus (overflow -> _other_)
+    # allow_hosts:
+    #   - "app.example.com"
     dimensions:
       - clientRequestHTTPHost
       - clientCountryName
@@ -90,12 +101,16 @@ checkpoint:
   #   loki   - stateless resume by querying latest ingested timestamp from Loki (requires loki_url)
   type: "file"
   file_path: "/var/lib/cloudflare-telemetry/checkpoints.json"
-  # When type is "loki":
+  # When type is "loki" (omitted loki_tenant_id, loki_headers, and loki_job inherit from sinks.loki when enabled):
   # loki_url: "http://loki:3100"
-  # loki_job: "cloudflare" # defaults to "cloudflare"
+  # loki_job: "cloudflare"
+  # loki_tenant_id: ""
+  # loki_max_lookback: 72h # Optional cap on progressive lookbacks (24h, 7d, 30d)
+  # loki_headers:
+  #   Authorization: "Bearer ${file:/run/secrets/loki_token}"
 
 sinks:
-  # Prometheus / OpenMetrics scrape endpoint + /healthz
+  # Prometheus / OpenMetrics scrape endpoint + /healthz + /readyz
   prometheus:
     enabled: true
     listen_addr: ":9108"
@@ -104,15 +119,19 @@ sinks:
   # Native Grafana Loki push sink (/loki/api/v1/push)
   loki:
     enabled: false
+    required: true  # set false so outages do not stall checkpoints or degrade /readyz
     endpoint: "http://loki:3100/loki/api/v1/push"
     labels:
       job: "cloudflare"
     # tenant_id: "" # Optional X-Scope-OrgID header for multi-tenant Loki
+    # headers:
+    #   Authorization: "Bearer ${file:/run/secrets/loki_token}"
 
   # Standards-compliant OTLP/HTTP JSON exporter (Grafana Alloy, OTel Collector, Elastic, Splunk, Datadog)
   # Requires logs_endpoint and/or metrics_endpoint when enabled.
   otlp:
     enabled: false
+    required: true
     logs_endpoint: "http://otel-collector:4318/v1/logs"
     metrics_endpoint: "http://otel-collector:4318/v1/metrics"
     service_name: "cloudflare-telemetry"
@@ -120,6 +139,7 @@ sinks:
     #   Authorization: "Bearer ${OTLP_TOKEN}"
 
   # Newline-delimited JSON (NDJSON) to stdout for container log collectors
+  # When enabled, operational slog logs automatically switch to stderr unless logging.output is set.
   stdout:
     enabled: false
 
@@ -127,6 +147,7 @@ sinks:
   # Supports IBM QRadar LEEF 2.0 (leef), ArcSight/Wazuh/Graylog CEF:0 (cef), or JSON (json).
   syslog:
     enabled: false
+    required: true
     network: "tcp"                        # udp, tcp, tcp+tls
     address: "qradar.example.com:514"     # host:port (514 for udp/tcp, 6514 for tcp+tls)
     format: "leef"                        # leef, cef, json
@@ -136,6 +157,7 @@ sinks:
   # Native Splunk HTTP Event Collector (HEC) sink
   splunk_hec:
     enabled: false
+    required: true
     endpoint: "https://splunk.example.com:8088/services/collector/event"
     token: "${SPLUNK_HEC_TOKEN}"
     index: "cloudflare"                   # optional; uses token default index if omitted
@@ -148,13 +170,20 @@ sinks:
   # Generic REST / Webhook SIEM sink (batched JSON array or wrapped object)
   webhook:
     enabled: false
+    required: false                       # example optional secondary sink
     endpoint: "https://siem.example.com/api/v1/events"
     batch_size: 500
     # wrap_field: "events"                # optional; wraps batch as {"events": [...]} instead of raw [...]
     # headers:
     #   Authorization: "Bearer ${SIEM_WEBHOOK_TOKEN}"
 
+# Standalone /healthz and /readyz HTTP listener when sinks.prometheus.enabled is false.
+# Omit when sinks.prometheus.enabled is true (or match sinks.prometheus.listen_addr).
+# health:
+#   listen_addr: ":9108"
+
 logging:
   level: "info"              # debug, info, warn, error
   format: "json"             # json, text
+  # output: ""               # stdout, stderr, or empty (auto: stderr when sinks.stdout.enabled, else stdout)
   heartbeat_interval: 5m     # periodic system health heartbeat log (0 defaults to 5m; negative disables)

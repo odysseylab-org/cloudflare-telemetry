@@ -1,6 +1,6 @@
 services:
   cloudflare-telemetry:
-    image: ghcr.io/odysseylab-org/cloudflare-telemetry:v0.1.0
+    image: ghcr.io/odysseylab-org/cloudflare-telemetry:v0.3.0
     container_name: cloudflare-telemetry
     restart: unless-stopped
     command:
@@ -8,8 +8,10 @@ services:
     environment:
       CLOUDFLARE_API_TOKEN: "${CLOUDFLARE_API_TOKEN}"
       CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID}"
-      CLOUDFLARE_ZONE_ID: "${CLOUDFLARE_ZONE_ID}"
-      # Optional proxy support (honored by all HTTP sinks & Cloudflare API client):
+      # Optional when using explicit cloudflare.zones in config.yaml:
+      # CLOUDFLARE_ZONE_ID: "${CLOUDFLARE_ZONE_ID}"
+      # Optional proxy support (honored by all HTTP sinks & Cloudflare API client;
+      # bypassed automatically by -healthcheck loopback probes):
       # HTTP_PROXY: "http://proxy:3128"
       # HTTPS_PROXY: "http://proxy:3128"
       # NO_PROXY: "localhost,127.0.0.1,loki,prometheus"
@@ -23,6 +25,12 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    healthcheck:
+      test: ["CMD", "/cloudflare-telemetry", "-healthcheck", "-config=/etc/cloudflare-telemetry/config.yaml"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
 volumes:
   cloudflare-telemetry-data:

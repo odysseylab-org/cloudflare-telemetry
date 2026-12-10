@@ -6,8 +6,8 @@ Security fixes are provided for the latest minor release line and `main`:
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` / `main` | Yes |
-| `< 0.1.0` | No |
+| `0.3.x` / `main` | Yes |
+| `< 0.3.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -46,4 +46,4 @@ Recommended deployment controls (shown in [examples/docker-compose.example.yml](
 
 - Mount the root filesystem read-only (`read_only: true`), with a dedicated volume only if using `checkpoint.type: file`.
 - Drop all Linux capabilities (`cap_drop: [ALL]`) and set `no-new-privileges:true`.
-- Keep the Prometheus `/metrics` and `/healthz` listener (`:9108`) bound to an internal/private network rather than exposed directly to the public internet.
+- Keep the HTTP listener (`:9108` for Prometheus `/metrics`, `/healthz`, and `/readyz`, or standalone `health.listen_addr`) bound to an internal/private network rather than exposed directly to the public internet.

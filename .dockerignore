@@ -4,8 +4,14 @@
 .dockerignore
 README.md
 LICENSE
+bin/
 dashboards/
 examples/
+config.yaml
+config.yml
+.env
+.env.*
+checkpoints.json
 *.md
 *.test
 *.out
