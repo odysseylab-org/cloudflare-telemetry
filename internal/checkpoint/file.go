@@ -14,9 +14,10 @@ import (
 // FileStore persists checkpoints as an atomically-written JSON file (temp file + fsync + rename).
 // In-memory state is mutated only after the atomic rename succeeds.
 type FileStore struct {
-	mu    sync.RWMutex
-	path  string
-	items map[string]time.Time
+	mu      sync.RWMutex
+	writeMu sync.Mutex
+	path    string
+	items   map[string]time.Time
 }
 
 // NewFileStore loads an existing checkpoint file if present, or initializes an empty store.
@@ -46,11 +47,11 @@ func NewFileStore(path string) (*FileStore, error) {
 	return fs, nil
 }
 
-func (s *FileStore) Get(_ context.Context, key string) (time.Time, bool) {
+func (s *FileStore) Get(_ context.Context, key string) (time.Time, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ts, ok := s.items[key]
-	return ts, ok
+	return ts, ok, nil
 }
 
 func (s *FileStore) Set(ctx context.Context, key string, ts time.Time) error {
@@ -63,13 +64,16 @@ func (s *FileStore) SetBatch(_ context.Context, updates map[string]time.Time) er
 	if len(updates) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
+	s.mu.RLock()
 	next := make(map[string]time.Time, len(s.items)+len(updates))
 	for k, v := range s.items {
 		next[k] = v
 	}
+	s.mu.RUnlock()
+
 	for k, v := range updates {
 		next[k] = v.UTC()
 	}
@@ -112,6 +116,8 @@ func (s *FileStore) SetBatch(_ context.Context, updates map[string]time.Time) er
 		return fmt.Errorf("rename checkpoint file: %w", err)
 	}
 	cleanup = false
+	s.mu.Lock()
 	s.items = next
+	s.mu.Unlock()
 	return nil
 }

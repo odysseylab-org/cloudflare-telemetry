@@ -19,11 +19,11 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
-func (s *MemoryStore) Get(_ context.Context, key string) (time.Time, bool) {
+func (s *MemoryStore) Get(_ context.Context, key string) (time.Time, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ts, ok := s.items[key]
-	return ts, ok
+	return ts, ok, nil
 }
 
 func (s *MemoryStore) Set(_ context.Context, key string, ts time.Time) error {
