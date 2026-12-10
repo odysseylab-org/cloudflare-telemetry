@@ -29,8 +29,6 @@ type accessRequestRecord struct {
 	UserUID    string `json:"user_uid"`
 }
 
-const maxAccessRequestPages = 10
-
 type accessRequestsResultInfo struct {
 	Page       int `json:"page"`
 	PerPage    int `json:"per_page"`
@@ -55,6 +53,7 @@ type AccessRequestsSource struct {
 	now       func() time.Time
 
 	mu                sync.Mutex
+	lossObserver      LossObserver
 	seen              map[string]time.Time
 	pendingCheckpoint *pendingCheckpoint
 	pendingSeen       map[string]time.Time
@@ -91,6 +90,25 @@ func NewAccessRequestsSource(
 func (s *AccessRequestsSource) Name() string            { return "access_requests" }
 func (s *AccessRequestsSource) Interval() time.Duration { return s.cfg.Interval }
 
+// SetLossObserver registers a callback for lossy-boundary metrics.
+func (s *AccessRequestsSource) SetLossObserver(fn LossObserver) {
+	s.mu.Lock()
+	s.lossObserver = fn
+	s.mu.Unlock()
+}
+
+func (s *AccessRequestsSource) emitLoss(reason string, n float64) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	obs := s.lossObserver
+	s.mu.Unlock()
+	if obs != nil {
+		obs(s.Name(), reason, n)
+	}
+}
+
 type accessMetricKey struct {
 	account string
 	appUID  string
@@ -109,24 +127,43 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 		return nil, nil, nil
 	}
 	now := s.now().UTC()
-	cutoff := now.Add(-24 * time.Hour)
 	cpKey := fmt.Sprintf("access:%s", s.accountID)
 
+	wm, found, err := s.store.Get(ctx, cpKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("access_requests checkpoint: %w", err)
+	}
 	since := now.Add(-s.cfg.InitialLookback)
-	if wm, ok := s.store.Get(ctx, cpKey); ok {
+	if found {
 		since = wm.UTC()
 	}
+	pruneRef := now
+	if since.Before(pruneRef) {
+		pruneRef = since
+	}
+	cutoff := pruneRef.Add(-24 * time.Hour)
 
 	path := fmt.Sprintf("/accounts/%s/access/logs/access_requests", url.PathEscape(s.accountID))
 
 	cursorSince := since
 	usePageParam := false
-	var allRecords []accessRequestRecord
-	for page := 1; page <= maxAccessRequestPages; page++ {
+	var (
+		allRecords  []accessRequestRecord
+		pageErr     error
+		antiWedgeTS time.Time
+	)
+	for page := 1; page <= maxEventPages; page++ {
 		if ctx.Err() != nil {
 			if page == 1 {
 				return nil, nil, ctx.Err()
 			}
+			s.emitLoss("truncated", 1)
+			pageErr = ctx.Err()
+			break
+		}
+		if len(allRecords) >= maxEventsPerPoll {
+			s.logger.Warn("access_requests reached per-poll event cap", "cap", maxEventsPerPoll)
+			s.emitLoss("truncated", 1)
 			break
 		}
 		q := url.Values{
@@ -144,14 +181,34 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 			if page == 1 {
 				return nil, nil, err
 			}
-			s.logger.Warn("access_requests pagination stopped early after error", "page", page, "error", err)
-			return nil, nil, err
+			s.logger.Warn("access_requests pagination stopped early after error; delivering completed pages",
+				"page", page, "error", err)
+			pageErr = err
+			break
 		}
 		if !env.Success {
-			return nil, nil, fmt.Errorf("cloudflare access_requests returned success=false")
+			err := fmt.Errorf("cloudflare access_requests returned success=false")
+			if page == 1 {
+				return nil, nil, err
+			}
+			pageErr = err
+			break
 		}
 
-		allRecords = append(allRecords, env.Result...)
+		remaining := maxEventsPerPoll - len(allRecords)
+		hitEventCap := false
+		if len(env.Result) > remaining {
+			allRecords = append(allRecords, env.Result[:remaining]...)
+			hitEventCap = true
+		} else {
+			allRecords = append(allRecords, env.Result...)
+		}
+
+		if hitEventCap {
+			s.logger.Warn("access_requests reached per-poll event cap mid-page", "page", page, "cap", maxEventsPerPoll)
+			s.emitLoss("truncated", 1)
+			break
+		}
 
 		if len(env.Result) == 0 {
 			break
@@ -160,10 +217,22 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 			if page >= env.ResultInfo.TotalPages {
 				break
 			}
+			if page == maxEventPages {
+				s.logger.Warn("access_requests reached max pages per poll",
+					"pages", maxEventPages, "total_pages", env.ResultInfo.TotalPages)
+				s.emitLoss("truncated", 1)
+				break
+			}
 			usePageParam = true
 			continue
 		}
 		if len(env.Result) < s.cfg.Limit {
+			break
+		}
+		if page == maxEventPages {
+			s.logger.Warn("access_requests reached max pages per poll with full page",
+				"pages", maxEventPages, "limit", s.cfg.Limit)
+			s.emitLoss("truncated", 1)
 			break
 		}
 
@@ -174,7 +243,23 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 				pageMaxTS = ts
 			}
 		}
-		if !pageMaxTS.After(cursorSince) || !pageMaxTS.Before(now) {
+		if !pageMaxTS.After(cursorSince) {
+			nextCursor := cursorSince.Add(time.Second)
+			if !pageMaxTS.IsZero() {
+				nextCursor = pageMaxTS.Add(time.Second)
+			}
+			s.logger.Warn("access_requests hit same-second saturation; advancing cursor +1s",
+				"page", page, "limit", s.cfg.Limit, "next_cursor", nextCursor.Format(time.RFC3339))
+			s.emitLoss("truncated", 1)
+			cursorSince = nextCursor
+			antiWedgeTS = nextCursor
+			usePageParam = false
+			if !cursorSince.Before(now) {
+				break
+			}
+			continue
+		}
+		if !pageMaxTS.Before(now) {
 			break
 		}
 		cursorSince = pageMaxTS
@@ -203,7 +288,7 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 		if seenAt, dup := s.seen[dedupeKey]; dup && !seenAt.Before(cutoff) {
 			continue
 		}
-		batchSeen[dedupeKey] = now
+		batchSeen[dedupeKey] = ts
 
 		if ts.After(maxTS) {
 			maxTS = ts
@@ -246,12 +331,19 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 	s.mu.Unlock()
 
 	var pendingCP *pendingCheckpoint
-	if !maxTS.IsZero() {
-		pendingCP = &pendingCheckpoint{key: cpKey, ts: maxTS}
-	} else if !rawMaxTS.IsZero() {
-		pendingCP = &pendingCheckpoint{key: cpKey, ts: rawMaxTS}
-	} else if safeAdvance := now.Add(-time.Minute); safeAdvance.After(since) {
-		pendingCP = &pendingCheckpoint{key: cpKey, ts: safeAdvance}
+	bestTS := maxTS
+	if rawMaxTS.After(bestTS) {
+		bestTS = rawMaxTS
+	}
+	if antiWedgeTS.After(bestTS) {
+		bestTS = antiWedgeTS
+	}
+	if !bestTS.IsZero() {
+		pendingCP = &pendingCheckpoint{key: cpKey, ts: bestTS}
+	} else if pageErr == nil {
+		if safeAdvance := now.Add(-time.Minute); safeAdvance.After(since) {
+			pendingCP = &pendingCheckpoint{key: cpKey, ts: safeAdvance}
+		}
 	}
 
 	metrics := make([]model.MetricSample, 0, len(counts))
@@ -274,10 +366,10 @@ func (s *AccessRequestsSource) Poll(ctx context.Context) ([]model.LogEvent, []mo
 	s.mu.Lock()
 	s.pendingCheckpoint = pendingCP
 	s.pendingSeen = batchSeen
-	s.pendingNow = now
+	s.pendingNow = pruneRef
 	s.mu.Unlock()
 
-	return events, metrics, nil
+	return events, metrics, pageErr
 }
 
 func (s *AccessRequestsSource) Commit(ctx context.Context) error {
@@ -288,13 +380,18 @@ func (s *AccessRequestsSource) Commit(ctx context.Context) error {
 	s.pendingCheckpoint = nil
 	s.pendingSeen = nil
 	s.pendingNow = time.Time{}
-	if !commitNow.IsZero() {
-		pruneSeen(s.seen, commitNow.Add(-24*time.Hour), 50000)
-	}
 	for k, ts := range seenBatch {
 		s.seen[k] = ts
 	}
+	var evicted int
+	if !commitNow.IsZero() {
+		evicted = pruneSeen(s.seen, commitNow.Add(-24*time.Hour), 50000)
+	}
 	s.mu.Unlock()
+
+	if evicted > 0 {
+		s.emitLoss("dedupe_evict", float64(evicted))
+	}
 
 	if cp != nil {
 		if err := s.store.Set(ctx, cp.key, cp.ts); err != nil {

@@ -16,18 +16,6 @@ import (
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 )
 
-var allowedHTTPDimensions = map[string]bool{
-	"clientRequestHTTPHost": true,
-	"clientCountryName":     true,
-	"edgeResponseStatus":    true,
-	"originResponseStatus":  true,
-	"securityAction":        true,
-	"cacheStatus":           true,
-	"clientRequestHTTPMethodName": true,
-	"clientRequestHTTPProtocol":   true,
-	"edgeResponseContentTypeName": true,
-}
-
 type httpGroupRow struct {
 	Count      uint64 `json:"count"`
 	Dimensions struct {
@@ -50,16 +38,19 @@ type httpGroupsResponse struct {
 // HTTPGroupsSource polls Cloudflare GraphQL httpRequestsAdaptiveGroups (Free+)
 // over settled non-overlapping windows [watermark, now - lag) and emits counter deltas.
 type HTTPGroupsSource struct {
-	client      *cloudflare.Client
-	store       checkpoint.Store
-	zones       []config.ZoneConfig
-	cfg         config.HTTPGroupsSourceConfig
-	dimensions  []string
-	logger      *slog.Logger
-	now         func() time.Time
-	hostLimiter *hostLimiter
+	client          *cloudflare.Client
+	store           checkpoint.Store
+	zones           []config.ZoneConfig
+	cfg             config.HTTPGroupsSourceConfig
+	dimensions      []string
+	hasOriginStatus bool
+	logger          *slog.Logger
+	now             func() time.Time
+	hostLimiter     *hostLimiter
 
 	mu                 sync.Mutex
+	caps               map[string]*cloudflare.ZoneCapabilities
+	lossObserver       LossObserver
 	pendingCheckpoints []pendingCheckpoint
 }
 
@@ -86,15 +77,23 @@ func NewHTTPGroupsSource(
 	if len(dims) == 0 {
 		dims = append([]string(nil), config.DefaultHTTPDimensions...)
 	}
+	hasOrigin := false
+	for _, d := range dims {
+		if d == "originResponseStatus" {
+			hasOrigin = true
+			break
+		}
+	}
 	return &HTTPGroupsSource{
-		client:      client,
-		store:       store,
-		zones:       zones,
-		cfg:         cfg,
-		dimensions:  dims,
-		logger:      logger,
-		now:         time.Now,
-		hostLimiter: newHostLimiter(cfg.MaxHosts),
+		client:          client,
+		store:           store,
+		zones:           zones,
+		cfg:             cfg,
+		dimensions:      dims,
+		hasOriginStatus: hasOrigin,
+		logger:          logger,
+		now:             time.Now,
+		hostLimiter:     newHostLimiter(cfg.MaxHosts, cfg.AllowHosts, logger),
 	}
 }
 
@@ -103,7 +102,7 @@ func sanitizeDimensions(in []string) []string {
 	out := make([]string, 0, len(in))
 	for _, d := range in {
 		d = strings.TrimSpace(d)
-		if allowedHTTPDimensions[d] && !seen[d] {
+		if config.AllowedHTTPDimensions[d] && !seen[d] {
 			seen[d] = true
 			out = append(out, d)
 		}
@@ -113,6 +112,42 @@ func sanitizeDimensions(in []string) []string {
 
 func (s *HTTPGroupsSource) Name() string            { return "http_groups" }
 func (s *HTTPGroupsSource) Interval() time.Duration { return s.cfg.Interval }
+
+// SetCapabilities supplies probed per-zone Cloudflare GraphQL retention/span bounds.
+func (s *HTTPGroupsSource) SetCapabilities(caps map[string]*cloudflare.ZoneCapabilities) {
+	s.mu.Lock()
+	s.caps = caps
+	s.mu.Unlock()
+}
+
+// SetLossObserver registers a callback for lossy-boundary metrics.
+func (s *HTTPGroupsSource) SetLossObserver(fn LossObserver) {
+	s.mu.Lock()
+	s.lossObserver = fn
+	s.mu.Unlock()
+}
+
+func (s *HTTPGroupsSource) emitLoss(reason string, n float64) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	obs := s.lossObserver
+	s.mu.Unlock()
+	if obs != nil {
+		obs(s.Name(), reason, n)
+	}
+}
+
+func (s *HTTPGroupsSource) zoneBounds(zoneID string) WindowBounds {
+	s.mu.Lock()
+	c := s.caps[zoneID]
+	s.mu.Unlock()
+	if c == nil {
+		return defaultWindowBounds()
+	}
+	return windowBoundsFromCap(&c.HTTPRequestsAdaptiveGroups)
+}
 
 type httpMetricKey struct {
 	zone           string
@@ -159,34 +194,49 @@ func (s *HTTPGroupsSource) Poll(ctx context.Context) ([]model.LogEvent, []model.
 		zoneResults    []zoneHTTPResult
 		pollHostCounts = make(map[string]float64)
 		pendingCP      []pendingCheckpoint
-		firstErr       error
+		errs           []error
 	)
 
 	for _, z := range s.zones {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		cpKey := fmt.Sprintf("http_groups:%s", z.ID)
-		from, to, ok := settledWindow(ctx, s.store, cpKey, now, s.cfg.Lag, s.cfg.Interval, time.Second)
-		if !ok {
+		wr, err := settledWindow(ctx, s.store, cpKey, now, s.cfg.Lag, s.cfg.Interval, time.Second, s.zoneBounds(z.ID))
+		if err != nil {
+			s.logger.Warn("http_groups checkpoint lookup failed; deferring zone poll",
+				"zone", z.Name, "zone_id", z.ID, "error", err)
+			errs = append(errs, fmt.Errorf("http_groups checkpoint %s: %w", z.Name, err))
 			continue
+		}
+		if !wr.OK {
+			continue
+		}
+		if wr.Clamped {
+			s.logger.Warn("http_groups checkpoint older than Cloudflare retention; clamping window forward",
+				"zone", z.Name, "zone_id", z.ID, "skipped", wr.Skipped.Round(time.Second).String())
+			s.emitLoss("window_clamped", 1)
 		}
 
 		vars := map[string]any{
 			"zoneTag": z.ID,
-			"since":   from.Format(time.RFC3339),
-			"until":   to.Format(time.RFC3339),
+			"since":   wr.From.Format(time.RFC3339),
+			"until":   wr.To.Format(time.RFC3339),
 			"limit":   s.cfg.Limit,
 		}
 		var resp httpGroupsResponse
 		if err := s.client.GraphQL(ctx, query, vars, &resp); err != nil {
 			s.logger.Warn("http_groups poll failed for zone", "zone", z.Name, "zone_id", z.ID, "error", err)
-			if firstErr == nil {
-				firstErr = err
-			}
+			errs = append(errs, err)
 			continue
 		}
 
 		rawCounts := make(map[httpMetricKey]float64)
+		rawRows := 0
 		for _, zoneData := range resp.Viewer.Zones {
 			for _, row := range zoneData.HTTPRequestsAdaptiveGroups {
+				rawRows++
 				if row.Count == 0 {
 					continue
 				}
@@ -194,37 +244,52 @@ func (s *HTTPGroupsSource) Poll(ctx context.Context) ([]model.LogEvent, []model.
 				if row.Dimensions.EdgeResponseStatus > 0 {
 					edgeStatus = strconv.Itoa(row.Dimensions.EdgeResponseStatus)
 				}
+				reachedOrigin := "unknown"
+				if s.hasOriginStatus {
+					reachedOrigin = boolLabel(row.Dimensions.OriginResponseStatus > 0)
+				}
+				canonHost := model.CanonicalizeHTTPHost(row.Dimensions.ClientRequestHTTPHost)
 				mk := httpMetricKey{
 					zone:           z.Name,
-					host:           row.Dimensions.ClientRequestHTTPHost,
+					host:           canonHost,
 					country:        row.Dimensions.ClientCountryName,
 					edgeStatus:     edgeStatus,
-					reachedOrigin:  boolLabel(row.Dimensions.OriginResponseStatus > 0),
+					reachedOrigin:  reachedOrigin,
 					securityAction: row.Dimensions.SecurityAction,
 				}
 				rawCounts[mk] += float64(row.Count)
-				pollHostCounts[row.Dimensions.ClientRequestHTTPHost] += float64(row.Count)
+				if canonHost != "" {
+					pollHostCounts[canonHost] += float64(row.Count)
+				}
 			}
 		}
 
-		if len(rawCounts) > 0 {
-			zoneResults = append(zoneResults, zoneHTTPResult{to: to, rawCounts: rawCounts})
+		if rawRows >= s.cfg.Limit {
+			s.logger.Warn("http_groups reached query limit; grouped metrics in this window may be truncated",
+				"zone", z.Name, "limit", s.cfg.Limit, "rows", rawRows)
+			s.emitLoss("truncated", 1)
 		}
-		pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: to})
+
+		if len(rawCounts) > 0 {
+			zoneResults = append(zoneResults, zoneHTTPResult{to: wr.To, rawCounts: rawCounts})
+		}
+		pendingCP = append(pendingCP, pendingCheckpoint{key: cpKey, zone: z.Name, ts: wr.To})
 	}
 
-	if len(pollHostCounts) > 0 {
+	if len(zoneResults) > 0 {
 		hostMap := s.hostLimiter.StageResolve(pollHostCounts)
 		for _, zr := range zoneResults {
 			counts := make(map[httpMetricKey]float64, len(zr.rawCounts))
 			for mk, v := range zr.rawCounts {
-				mk.host = hostMap[mk.host]
+				if mk.host != "" {
+					mk.host = hostMap[mk.host]
+				}
 				counts[mk] += v
 			}
 			for mk, v := range counts {
 				metrics = append(metrics, model.MetricSample{
 					Name: "cloudflare_zone_requests_total",
-					Help: "Total Cloudflare edge HTTP requests.",
+					Help: `Total Cloudflare edge HTTP requests (reached_origin="false" reflects originResponseStatus == 0, including edge cache hits and blocks).`,
 					Type: model.MetricCounter,
 					Labels: map[string]string{
 						"zone":            mk.zone,
@@ -245,7 +310,7 @@ func (s *HTTPGroupsSource) Poll(ctx context.Context) ([]model.LogEvent, []model.
 	s.pendingCheckpoints = pendingCP
 	s.mu.Unlock()
 
-	return nil, metrics, firstErr
+	return nil, metrics, errors.Join(errs...)
 }
 
 func (s *HTTPGroupsSource) Commit(ctx context.Context) error {
@@ -254,20 +319,28 @@ func (s *HTTPGroupsSource) Commit(ctx context.Context) error {
 	s.pendingCheckpoints = nil
 	s.mu.Unlock()
 
-	s.hostLimiter.Commit()
-
-	var errs []error
-	for _, cp := range cps {
-		if err := s.store.Set(ctx, cp.key, cp.ts); err != nil {
-			s.logger.Warn("failed to persist http_groups checkpoint", "zone", cp.zone, "error", err)
-			errs = append(errs, fmt.Errorf("http_groups checkpoint %s: %w", cp.zone, err))
-		}
+	if overflow := s.hostLimiter.Commit(); overflow > 0 {
+		s.emitLoss("host_overflow", overflow)
 	}
-	return errors.Join(errs...)
+
+	if len(cps) == 0 {
+		return nil
+	}
+	updates := make(map[string]time.Time, len(cps))
+	for _, cp := range cps {
+		updates[cp.key] = cp.ts
+	}
+	if err := checkpoint.SetMany(ctx, s.store, updates); err != nil {
+		s.logger.Warn("failed to persist http_groups checkpoints", "count", len(updates), "error", err)
+		return fmt.Errorf("http_groups checkpoints: %w", err)
+	}
+	return nil
 }
 
 func (s *HTTPGroupsSource) CommitHosts() {
-	s.hostLimiter.Commit()
+	if overflow := s.hostLimiter.Commit(); overflow > 0 {
+		s.emitLoss("host_overflow", overflow)
+	}
 }
 
 func (s *HTTPGroupsSource) Discard() {
