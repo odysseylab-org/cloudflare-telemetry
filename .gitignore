@@ -1,6 +1,6 @@
 # Binaries and build outputs
-cloudflare-telemetry
-cloudflare-telemetry.exe
+/cloudflare-telemetry
+/cloudflare-telemetry.exe
 /bin/
 /dist/
 

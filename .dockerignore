@@ -10,5 +10,5 @@ examples/
 *.test
 *.out
 coverage.txt
-cloudflare-telemetry
-cloudflare-telemetry.exe
+/cloudflare-telemetry
+/cloudflare-telemetry.exe
