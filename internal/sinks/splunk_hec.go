@@ -3,15 +3,16 @@ package sinks
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 )
 
@@ -25,9 +26,13 @@ type SplunkHECSink struct {
 	sourceType     string
 	host           string
 	batchSize      int
+	maxBatchBytes  int
 	client         *http.Client
 	maxAttempts    int
 	retryBaseDelay time.Duration
+
+	redactorMu sync.RWMutex
+	redactor   *httpclient.Redactor
 }
 
 // NewSplunkHECSink creates a Splunk HEC sink honoring HTTP_PROXY/NO_PROXY and optional TLS skip-verify.
@@ -53,32 +58,39 @@ func NewSplunkHECSink(cfg config.SplunkHECSinkConfig) *SplunkHECSink {
 		}
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
-	transport.MaxIdleConnsPerHost = 16
-	transport.TLSClientConfig = &tls.Config{
-		InsecureSkipVerify: cfg.TLSInsecureSkipVerify, //nolint:gosec // user-configurable for self-signed Splunk HEC certs
-		MinVersion:         tls.VersionTLS12,
-	}
-
+	token := strings.TrimSpace(cfg.Token)
 	return &SplunkHECSink{
-		endpoint:   strings.TrimSpace(cfg.Endpoint),
-		token:      strings.TrimSpace(cfg.Token),
-		index:      strings.TrimSpace(cfg.Index),
-		source:     source,
-		sourceType: sourceType,
-		host:       host,
-		batchSize:  batchSize,
-		client: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		endpoint:       strings.TrimSpace(cfg.Endpoint),
+		token:          token,
+		index:          strings.TrimSpace(cfg.Index),
+		source:         source,
+		sourceType:     sourceType,
+		host:           host,
+		batchSize:      batchSize,
+		maxBatchBytes:  defaultMaxBatchBytes,
+		client:         defaultSinkHTTPClient(cfg.TLSInsecureSkipVerify),
 		maxAttempts:    defaultMaxAttempts,
 		retryBaseDelay: defaultRetryBaseDelay,
+		redactor:       httpclient.NewRedactor(token),
 	}
+}
+
+// SetRedactor attaches a shared credential redactor and registers the HEC token.
+func (s *SplunkHECSink) SetRedactor(r *httpclient.Redactor) {
+	if r == nil {
+		return
+	}
+	r.Add(s.token)
+	s.redactorMu.Lock()
+	s.redactor = r
+	s.redactorMu.Unlock()
+}
+
+func (s *SplunkHECSink) currentRedactor() *httpclient.Redactor {
+	s.redactorMu.RLock()
+	r := s.redactor
+	s.redactorMu.RUnlock()
+	return r
 }
 
 // Name returns the sink identifier.
@@ -95,7 +107,7 @@ type splunkHECEvent struct {
 	Event      model.LogEvent `json:"event"`
 }
 
-// WriteLogs chunks events by BatchSize and posts newline-delimited HEC JSON payloads with retry.
+// WriteLogs chunks events by BatchSize and 2 MiB byte cap and posts NDJSON HEC payloads with retry.
 func (s *SplunkHECSink) WriteLogs(ctx context.Context, events []model.LogEvent) error {
 	if len(events) == 0 || s.endpoint == "" {
 		return nil
@@ -105,42 +117,48 @@ func (s *SplunkHECSink) WriteLogs(ctx context.Context, events []model.LogEvent) 
 	if batchSize <= 0 {
 		batchSize = defaultMaxBatchSize
 	}
+	batchBytes := s.maxBatchBytes
+	if batchBytes <= 0 {
+		batchBytes = defaultMaxBatchBytes
+	}
 
 	headers := map[string]string{
 		"Authorization": "Splunk " + s.token,
 	}
 
 	now := time.Now().UTC()
-	for start := 0; start < len(events); start += batchSize {
-		end := start + batchSize
-		if end > len(events) {
-			end = len(events)
+	lines := make([][]byte, 0, len(events))
+	for _, ev := range events {
+		ts := ev.Timestamp
+		if ts.IsZero() {
+			ts = now
 		}
+		hec := splunkHECEvent{
+			Time:       float64(ts.UTC().UnixNano()) / 1e9,
+			Host:       s.host,
+			Source:     s.source,
+			SourceType: s.sourceType,
+			Index:      s.index,
+			Event:      ev,
+		}
+		raw, err := json.Marshal(hec)
+		if err != nil {
+			return fmt.Errorf("marshal splunk hec event: %w", err)
+		}
+		raw = append(raw, '\n')
+		lines = append(lines, raw)
+	}
 
+	batches := sliceBatches(lines, batchSize, batchBytes, func(line []byte) int {
+		return len(line)
+	})
+	redactor := s.currentRedactor()
+	for _, batch := range batches {
 		var buf bytes.Buffer
-		for _, ev := range events[start:end] {
-			ts := ev.Timestamp
-			if ts.IsZero() {
-				ts = now
-			}
-			hec := splunkHECEvent{
-				Time:       float64(ts.UTC().UnixNano()) / 1e9,
-				Host:       s.host,
-				Source:     s.source,
-				SourceType: s.sourceType,
-				Index:      s.index,
-				Event:      ev,
-			}
-			raw, err := json.Marshal(hec)
-			if err != nil {
-				return fmt.Errorf("marshal splunk hec event: %w", err)
-			}
-			buf.Write(raw)
-			buf.WriteByte('\n')
+		for _, line := range batch {
+			buf.Write(line)
 		}
-
-		if err := postJSONWithRetry(ctx, s.client, "splunk_hec", s.endpoint, headers, buf.Bytes(), s.maxAttempts, s.retryBaseDelay); err != nil {
-			// Ensure token is never leaked in returned error text.
+		if err := postJSONWithRetry(ctx, s.client, "splunk_hec", s.endpoint, headers, buf.Bytes(), s.maxAttempts, s.retryBaseDelay, redactor); err != nil {
 			if s.token != "" && strings.Contains(err.Error(), s.token) {
 				return fmt.Errorf("splunk_hec delivery failed (redacted)")
 			}

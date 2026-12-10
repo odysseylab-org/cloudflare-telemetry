@@ -3,27 +3,27 @@ package sinks
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 )
 
 const (
-	otlpScopeName         = "github.com/odysseylab-org/cloudflare-telemetry"
-	defaultMaxBatchSize   = 500
-	defaultMaxAttempts    = 3
-	defaultRetryBaseDelay = 250 * time.Millisecond
+	otlpScopeName          = "github.com/odysseylab-org/cloudflare-telemetry"
+	defaultMaxBatchSize    = 500
+	defaultMaxAttempts     = 3
+	defaultRetryBaseDelay  = 250 * time.Millisecond
+	defaultSinkHTTPTimeout = 15 * time.Second
 )
 
 // OTLPSink exports normalized logs and metrics over OTLP/HTTP JSON.
@@ -34,23 +34,31 @@ type OTLPSink struct {
 	serviceName     string
 	client          *http.Client
 	maxBatchSize    int
+	maxBatchBytes   int
 	maxAttempts     int
 	retryBaseDelay  time.Duration
+
+	redactorMu sync.RWMutex
+	redactor   *httpclient.Redactor
 }
 
 // NewOTLPSink creates a standards-compliant OTLP/HTTP JSON exporter.
-// If client is nil, a default http.Client honoring HTTP_PROXY/NO_PROXY is used.
+// If client is nil, a shared httpclient with 15s timeout is used.
 func NewOTLPSink(cfg config.OTLPSinkConfig, client *http.Client) *OTLPSink {
 	if client == nil {
-		client = defaultHTTPClient()
+		client = defaultSinkHTTPClient(false)
 	}
 	serviceName := cfg.ServiceName
 	if serviceName == "" {
 		serviceName = "cloudflare-telemetry"
 	}
 	headers := make(map[string]string, len(cfg.Headers))
+	redactor := httpclient.NewRedactor()
 	for k, v := range cfg.Headers {
 		headers[k] = v
+		if httpclient.IsGlobalSecretHeaderName(k) {
+			redactor.Add(v)
+		}
 	}
 	return &OTLPSink{
 		logsEndpoint:    strings.TrimSpace(cfg.LogsEndpoint),
@@ -59,23 +67,40 @@ func NewOTLPSink(cfg config.OTLPSinkConfig, client *http.Client) *OTLPSink {
 		serviceName:     serviceName,
 		client:          client,
 		maxBatchSize:    defaultMaxBatchSize,
+		maxBatchBytes:   defaultMaxBatchBytes,
 		maxAttempts:     defaultMaxAttempts,
 		retryBaseDelay:  defaultRetryBaseDelay,
+		redactor:        redactor,
 	}
 }
 
-func defaultHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
-	transport.MaxIdleConnsPerHost = 16
-	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	return &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+// SetRedactor attaches a shared credential redactor.
+func (s *OTLPSink) SetRedactor(r *httpclient.Redactor) {
+	if r == nil {
+		return
 	}
+	for k, v := range s.headers {
+		if httpclient.IsGlobalSecretHeaderName(k) {
+			r.Add(v)
+		}
+	}
+	s.redactorMu.Lock()
+	s.redactor = r
+	s.redactorMu.Unlock()
+}
+
+func (s *OTLPSink) currentRedactor() *httpclient.Redactor {
+	s.redactorMu.RLock()
+	r := s.redactor
+	s.redactorMu.RUnlock()
+	return r
+}
+
+func defaultSinkHTTPClient(tlsInsecureSkipVerify bool) *http.Client {
+	return httpclient.NewClient(httpclient.ClientOptions{
+		Timeout:               defaultSinkHTTPTimeout,
+		TLSInsecureSkipVerify: tlsInsecureSkipVerify,
+	})
 }
 
 // Name returns the sink identifier.
@@ -83,7 +108,12 @@ func (s *OTLPSink) Name() string {
 	return "otlp"
 }
 
-// WriteLogs sends LogEvents to the configured OTLP/HTTP logs endpoint in bounded batches.
+type sizedOTLPLogRecord struct {
+	rec  otlpLogRecord
+	size int
+}
+
+// WriteLogs sends LogEvents to the configured OTLP/HTTP logs endpoint in count- and byte-bounded batches.
 func (s *OTLPSink) WriteLogs(ctx context.Context, events []model.LogEvent) error {
 	if len(events) == 0 || s.logsEndpoint == "" {
 		return nil
@@ -91,7 +121,7 @@ func (s *OTLPSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 
 	now := time.Now().UTC()
 	nowNano := strconv.FormatInt(now.UnixNano(), 10)
-	records := make([]otlpLogRecord, 0, len(events))
+	sized := make([]sizedOTLPLogRecord, 0, len(events))
 	for _, ev := range events {
 		ts := ev.Timestamp
 		if ts.IsZero() {
@@ -109,18 +139,29 @@ func (s *OTLPSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 			msg := ev.Message
 			rec.Body = &otlpAnyValue{StringValue: &msg}
 		}
-		records = append(records, rec)
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			return fmt.Errorf("marshal otlp log record: %w", err)
+		}
+		sized = append(sized, sizedOTLPLogRecord{rec: rec, size: len(raw) + 1})
 	}
 
 	batchSize := s.maxBatchSize
 	if batchSize <= 0 {
 		batchSize = defaultMaxBatchSize
 	}
+	batchBytes := s.maxBatchBytes
+	if batchBytes <= 0 {
+		batchBytes = defaultMaxBatchBytes
+	}
 
-	for start := 0; start < len(records); start += batchSize {
-		end := start + batchSize
-		if end > len(records) {
-			end = len(records)
+	batches := sliceBatches(sized, batchSize, batchBytes, func(item sizedOTLPLogRecord) int {
+		return item.size
+	})
+	for _, batch := range batches {
+		records := make([]otlpLogRecord, len(batch))
+		for i, item := range batch {
+			records[i] = item.rec
 		}
 		payload := otlpLogsRequest{
 			ResourceLogs: []otlpResourceLogs{
@@ -133,7 +174,7 @@ func (s *OTLPSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 					ScopeLogs: []otlpScopeLogs{
 						{
 							Scope:      otlpScope{Name: otlpScopeName},
-							LogRecords: records[start:end],
+							LogRecords: records,
 						},
 					},
 				},
@@ -146,7 +187,7 @@ func (s *OTLPSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 	return nil
 }
 
-// WriteMetrics sends MetricSamples to the configured OTLP/HTTP metrics endpoint in bounded batches.
+// WriteMetrics sends MetricSamples to the configured OTLP/HTTP metrics endpoint in count-bounded batches.
 func (s *OTLPSink) WriteMetrics(ctx context.Context, samples []model.MetricSample) error {
 	if len(samples) == 0 || s.metricsEndpoint == "" {
 		return nil
@@ -263,78 +304,7 @@ func (s *OTLPSink) postJSON(ctx context.Context, endpoint string, payload any) e
 	if err != nil {
 		return fmt.Errorf("marshal otlp payload: %w", err)
 	}
-	return postJSONWithRetry(ctx, s.client, "otlp", endpoint, s.headers, body, s.maxAttempts, s.retryBaseDelay)
-}
-
-func isRetryableStatus(code int) bool {
-	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || (code >= 500 && code <= 599)
-}
-
-func sanitizeEndpointForError(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "<invalid-url>"
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
-}
-
-func redactHeaderSecrets(msg string, headers map[string]string) string {
-	out := msg
-	for k, v := range headers {
-		val := strings.TrimSpace(v)
-		if val == "" {
-			continue
-		}
-		kl := strings.ToLower(k)
-		if kl == "authorization" || strings.Contains(kl, "token") || strings.Contains(kl, "key") || strings.Contains(kl, "secret") {
-			out = strings.ReplaceAll(out, val, "[REDACTED]")
-			// Also redact bare token after "Bearer "/"Splunk " prefix.
-			if parts := strings.Fields(val); len(parts) == 2 && len(parts[1]) >= 6 {
-				out = strings.ReplaceAll(out, parts[1], "[REDACTED]")
-			}
-		}
-	}
-	return out
-}
-
-func sinkRetryDelay(retryAfter string, baseDelay time.Duration, attempt int) time.Duration {
-	ra := strings.TrimSpace(retryAfter)
-	if ra != "" {
-		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
-			if secs > 300 {
-				secs = 300
-			}
-			return time.Duration(secs) * time.Second
-		}
-		if t, err := http.ParseTime(ra); err == nil {
-			if d := time.Until(t); d > 0 {
-				if d > 5*time.Minute {
-					d = 5 * time.Minute
-				}
-				return d
-			}
-		}
-	}
-	d := baseDelay * time.Duration(1<<attempt)
-	// ±25% jitter
-	return time.Duration(float64(d) * (0.75 + rand.Float64()*0.5))
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
+	return postJSONWithRetry(ctx, s.client, "otlp", endpoint, s.headers, body, s.maxAttempts, s.retryBaseDelay, s.currentRedactor())
 }
 
 func postJSONWithRetry(
@@ -346,6 +316,7 @@ func postJSONWithRetry(
 	body []byte,
 	maxAttempts int,
 	baseDelay time.Duration,
+	redactor *httpclient.Redactor,
 ) error {
 	if maxAttempts <= 0 {
 		maxAttempts = defaultMaxAttempts
@@ -353,62 +324,33 @@ func postJSONWithRetry(
 	if baseDelay <= 0 {
 		baseDelay = defaultRetryBaseDelay
 	}
-	safeEndpoint := sanitizeEndpointForError(endpoint)
-
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return fmt.Errorf("create %s request: %s", sinkLabel, redactHeaderSecrets(err.Error(), headers))
+	_, _, _, err := httpclient.Do(ctx, client, func(reqCtx context.Context) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if reqErr != nil {
+			return nil, reqErr
 		}
 		req.Header.Set("Content-Type", "application/json")
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("post %s %s: %s", sinkLabel, safeEndpoint, redactHeaderSecrets(err.Error(), headers))
-			if ctx.Err() != nil {
-				return lastErr
-			}
-			if attempt+1 < maxAttempts {
-				delay := sinkRetryDelay("", baseDelay, attempt)
-				if waitErr := sleepWithContext(ctx, delay); waitErr != nil {
-					return waitErr
-				}
-			}
-			continue
+		return req, nil
+	}, httpclient.RetryConfig{
+		MaxAttempts:       maxAttempts,
+		BaseDelay:         baseDelay,
+		MaxErrorBodyBytes: httpclient.DefaultMaxErrorBodyBytes,
+	}, redactor)
+	if err != nil {
+		var rlErr *httpclient.RateLimitError
+		if errors.As(err, &rlErr) {
+			return fmt.Errorf("%s %s returned status %d: %s", sinkLabel, redactor.SanitizeEndpoint(endpoint), rlErr.StatusCode, rlErr.Body)
 		}
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			return nil
+		var httpErr *httpclient.HTTPError
+		if errors.As(err, &httpErr) {
+			return fmt.Errorf("%s %s returned status %d: %s", sinkLabel, httpErr.Endpoint, httpErr.StatusCode, httpErr.Body)
 		}
-
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-
-		lastErr = fmt.Errorf("%s %s returned status %d: %s",
-			sinkLabel, safeEndpoint, resp.StatusCode,
-			redactHeaderSecrets(strings.TrimSpace(string(errBody)), headers))
-		if !isRetryableStatus(resp.StatusCode) {
-			return lastErr
-		}
-		if attempt+1 < maxAttempts {
-			delay := sinkRetryDelay(resp.Header.Get("Retry-After"), baseDelay, attempt)
-			if waitErr := sleepWithContext(ctx, delay); waitErr != nil {
-				return waitErr
-			}
-		}
+		return fmt.Errorf("post %s %s: %w", sinkLabel, redactor.SanitizeEndpoint(endpoint), err)
 	}
-	return lastErr
+	return nil
 }
 
 func buildLogAttributes(ev model.LogEvent) []otlpKeyValue {

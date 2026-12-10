@@ -2,14 +2,15 @@ package sinks
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 )
 
@@ -19,10 +20,14 @@ type WebhookSink struct {
 	endpoint       string
 	headers        map[string]string
 	batchSize      int
+	maxBatchBytes  int
 	wrapField      string
 	client         *http.Client
 	maxAttempts    int
 	retryBaseDelay time.Duration
+
+	redactorMu sync.RWMutex
+	redactor   *httpclient.Redactor
 }
 
 // NewWebhookSink creates a generic HTTP JSON webhook sink honoring HTTP_PROXY/NO_PROXY.
@@ -32,30 +37,47 @@ func NewWebhookSink(cfg config.WebhookSinkConfig) *WebhookSink {
 		batchSize = defaultMaxBatchSize
 	}
 	headers := make(map[string]string, len(cfg.Headers))
+	redactor := httpclient.NewRedactor()
 	for k, v := range cfg.Headers {
 		headers[k] = v
+		if httpclient.IsGlobalSecretHeaderName(k) {
+			redactor.Add(v)
+		}
 	}
-
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
-	transport.MaxIdleConnsPerHost = 16
-	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 
 	return &WebhookSink{
-		endpoint:  strings.TrimSpace(cfg.Endpoint),
-		headers:   headers,
-		batchSize: batchSize,
-		wrapField: strings.TrimSpace(cfg.WrapField),
-		client: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		endpoint:       strings.TrimSpace(cfg.Endpoint),
+		headers:        headers,
+		batchSize:      batchSize,
+		maxBatchBytes:  defaultMaxBatchBytes,
+		wrapField:      strings.TrimSpace(cfg.WrapField),
+		client:         defaultSinkHTTPClient(false),
 		maxAttempts:    defaultMaxAttempts,
 		retryBaseDelay: defaultRetryBaseDelay,
+		redactor:       redactor,
 	}
+}
+
+// SetRedactor attaches a shared credential redactor.
+func (s *WebhookSink) SetRedactor(r *httpclient.Redactor) {
+	if r == nil {
+		return
+	}
+	for k, v := range s.headers {
+		if httpclient.IsGlobalSecretHeaderName(k) {
+			r.Add(v)
+		}
+	}
+	s.redactorMu.Lock()
+	s.redactor = r
+	s.redactorMu.Unlock()
+}
+
+func (s *WebhookSink) currentRedactor() *httpclient.Redactor {
+	s.redactorMu.RLock()
+	r := s.redactor
+	s.redactorMu.RUnlock()
+	return r
 }
 
 // Name returns the sink identifier.
@@ -63,7 +85,11 @@ func (s *WebhookSink) Name() string {
 	return "webhook"
 }
 
-// WriteLogs chunks events by BatchSize and posts JSON payloads with transient 429/5xx retry.
+type rawWebhookEvent struct {
+	raw json.RawMessage
+}
+
+// WriteLogs chunks events by BatchSize and 2 MiB byte cap and posts JSON payloads with retry.
 func (s *WebhookSink) WriteLogs(ctx context.Context, events []model.LogEvent) error {
 	if len(events) == 0 || s.endpoint == "" {
 		return nil
@@ -73,17 +99,32 @@ func (s *WebhookSink) WriteLogs(ctx context.Context, events []model.LogEvent) er
 	if batchSize <= 0 {
 		batchSize = defaultMaxBatchSize
 	}
+	batchBytes := s.maxBatchBytes
+	if batchBytes <= 0 {
+		batchBytes = defaultMaxBatchBytes
+	}
 
-	for start := 0; start < len(events); start += batchSize {
-		end := start + batchSize
-		if end > len(events) {
-			end = len(events)
+	encoded := make([]rawWebhookEvent, 0, len(events))
+	for _, ev := range events {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return fmt.Errorf("marshal webhook event: %w", err)
 		}
-		chunk := events[start:end]
+		encoded = append(encoded, rawWebhookEvent{raw: raw})
+	}
 
-		var payload any = chunk
+	batches := sliceBatches(encoded, batchSize, batchBytes, func(item rawWebhookEvent) int {
+		return len(item.raw) + 1
+	})
+	redactor := s.currentRedactor()
+	for _, batch := range batches {
+		rawSlice := make([]json.RawMessage, len(batch))
+		for i, item := range batch {
+			rawSlice[i] = item.raw
+		}
+		var payload any = rawSlice
 		if s.wrapField != "" {
-			payload = map[string]any{s.wrapField: chunk}
+			payload = map[string]any{s.wrapField: rawSlice}
 		}
 
 		body, err := json.Marshal(payload)
@@ -91,7 +132,7 @@ func (s *WebhookSink) WriteLogs(ctx context.Context, events []model.LogEvent) er
 			return fmt.Errorf("marshal webhook payload: %w", err)
 		}
 
-		if err := postJSONWithRetry(ctx, s.client, "webhook", s.endpoint, s.headers, body, s.maxAttempts, s.retryBaseDelay); err != nil {
+		if err := postJSONWithRetry(ctx, s.client, "webhook", s.endpoint, s.headers, body, s.maxAttempts, s.retryBaseDelay, redactor); err != nil {
 			return err
 		}
 	}

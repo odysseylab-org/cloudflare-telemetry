@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	syslogFacilityLocal0 = 16
-	syslogDialTimeout    = 10 * time.Second
-	syslogWriteTimeout   = 10 * time.Second
-	maxUDPSyslogBytes    = 60 << 10
+	syslogFacilityLocal0   = 16
+	syslogDialTimeout      = 10 * time.Second
+	syslogWriteTimeout     = 10 * time.Second
+	maxUDPSyslogBytes      = 60 << 10
+	maxTCPSyslogChunkBytes = 256 << 10
 )
 
 // SyslogSink streams normalized Cloudflare log events over RFC5424 syslog
@@ -35,8 +36,9 @@ type SyslogSink struct {
 	hostname              string
 	tlsInsecureSkipVerify bool
 
-	mu   sync.Mutex
-	conn net.Conn
+	mu      sync.Mutex
+	version string
+	conn    net.Conn
 }
 
 // NewSyslogSink validates configuration and creates a SyslogSink.
@@ -83,7 +85,29 @@ func NewSyslogSink(cfg config.SyslogSinkConfig) (*SyslogSink, error) {
 		tag:                   tag,
 		hostname:              hostname,
 		tlsInsecureSkipVerify: cfg.TLSInsecureSkipVerify,
+		version:               "dev",
 	}, nil
+}
+
+// SetVersion configures the collector version emitted in LEEF 2.0 and CEF:0 headers.
+func (s *SyslogSink) SetVersion(version string) {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return
+	}
+	s.mu.Lock()
+	s.version = v
+	s.mu.Unlock()
+}
+
+func (s *SyslogSink) currentVersion() string {
+	s.mu.Lock()
+	v := s.version
+	s.mu.Unlock()
+	if v == "" {
+		return "dev"
+	}
+	return v
 }
 
 // Name returns the sink identifier.
@@ -111,13 +135,13 @@ func (s *SyslogSink) WriteLogs(ctx context.Context, events []model.LogEvent) err
 		return nil
 	}
 
+	ver := s.currentVersion()
 	frames := make([][]byte, 0, len(events))
-	totalBytes := 0
 	for _, ev := range events {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		frame, err := s.formatRFC5424(ev)
+		frame, err := s.formatRFC5424(ev, ver)
 		if err != nil {
 			return fmt.Errorf("format syslog event: %w", err)
 		}
@@ -129,7 +153,6 @@ func (s *SyslogSink) WriteLogs(ctx context.Context, events []model.LogEvent) err
 			frame = truncated
 		}
 		frames = append(frames, frame)
-		totalBytes += len(frame)
 	}
 
 	s.mu.Lock()
@@ -144,11 +167,24 @@ func (s *SyslogSink) WriteLogs(ctx context.Context, events []model.LogEvent) err
 		return nil
 	}
 
-	batch := make([]byte, 0, totalBytes)
-	for _, frame := range frames {
-		batch = append(batch, frame...)
+	// Chunk TCP/TLS writes to <= 256 KiB so paginated bursts do not time out mid-write.
+	chunks := sliceBatches(frames, len(frames), maxTCPSyslogChunkBytes, func(frame []byte) int {
+		return len(frame)
+	})
+	for _, chunk := range chunks {
+		chunkBytes := 0
+		for _, f := range chunk {
+			chunkBytes += len(f)
+		}
+		batch := make([]byte, 0, chunkBytes)
+		for _, f := range chunk {
+			batch = append(batch, f...)
+		}
+		if err := s.writeFrameLocked(ctx, batch); err != nil {
+			return err
+		}
 	}
-	return s.writeFrameLocked(ctx, batch)
+	return nil
 }
 
 func (s *SyslogSink) writeFrameLocked(ctx context.Context, frame []byte) error {
@@ -201,7 +237,7 @@ func (s *SyslogSink) dial(ctx context.Context) (net.Conn, error) {
 	}
 }
 
-func (s *SyslogSink) formatRFC5424(ev model.LogEvent) ([]byte, error) {
+func (s *SyslogSink) formatRFC5424(ev model.LogEvent, version string) ([]byte, error) {
 	ts := ev.Timestamp
 	if ts.IsZero() {
 		ts = time.Now().UTC()
@@ -217,9 +253,9 @@ func (s *SyslogSink) formatRFC5424(ev model.LogEvent) ([]byte, error) {
 	)
 	switch s.format {
 	case "leef":
-		payload = formatLEEF(ev, ts)
+		payload = formatLEEF(ev, ts, version)
 	case "cef":
-		payload = formatCEF(ev, ts)
+		payload = formatCEF(ev, ts, version)
 	case "json":
 		raw, mErr := json.Marshal(ev)
 		if mErr != nil {
@@ -275,7 +311,7 @@ func mapCEFSeverity(sev string) int {
 }
 
 // formatLEEF encodes an IBM QRadar LEEF 2.0 payload with tab-delimited key=value fields.
-func formatLEEF(ev model.LogEvent, ts time.Time) string {
+func formatLEEF(ev model.LogEvent, ts time.Time, version string) string {
 	eventID := ev.Dataset
 	if eventID == "" {
 		eventID = "cloudflare"
@@ -322,12 +358,12 @@ func formatLEEF(ev model.LogEvent, ts time.Time) string {
 		}
 	}
 
-	header := fmt.Sprintf("LEEF:2.0|OdysseyLab|cloudflare-telemetry|0.1|%s|\t", escapeLEEFHeader(eventID))
+	header := fmt.Sprintf("LEEF:2.0|OdysseyLab|cloudflare-telemetry|%s|%s|\t", escapeLEEFHeader(version), escapeLEEFHeader(eventID))
 	return header + strings.Join(pairs, "\t")
 }
 
 // formatCEF encodes an ArcSight/Wazuh/Graylog CEF:0 payload.
-func formatCEF(ev model.LogEvent, ts time.Time) string {
+func formatCEF(ev model.LogEvent, ts time.Time, version string) string {
 	dataset := ev.Dataset
 	if dataset == "" {
 		dataset = "cloudflare"
@@ -359,7 +395,8 @@ func formatCEF(ev model.LogEvent, ts time.Time) string {
 	add("cs2", ev.Zone)
 	add("msg", ev.Message)
 
-	header := fmt.Sprintf("CEF:0|OdysseyLab|cloudflare-telemetry|0.1|%s|%s|%d|",
+	header := fmt.Sprintf("CEF:0|OdysseyLab|cloudflare-telemetry|%s|%s|%s|%d|",
+		escapeCEFHeader(version),
 		escapeCEFHeader(dataset),
 		escapeCEFHeader(name),
 		sev,

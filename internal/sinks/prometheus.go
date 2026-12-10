@@ -2,11 +2,7 @@ package sinks
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -24,19 +20,14 @@ const (
 	metricBuildInfo      = "cloudflare_telemetry_info"
 	metricSourceEvents   = "cloudflare_telemetry_source_events_total"
 	metricSinkEvents     = "cloudflare_telemetry_sink_events_total"
+	metricSinkDeliveries = "cloudflare_telemetry_sink_deliveries_total"
+	metricCheckpointOps  = "cloudflare_telemetry_checkpoint_operations_total"
+	metricLossEvents     = "cloudflare_telemetry_loss_events_total"
 	metricPollDuration   = "cloudflare_telemetry_poll_duration_seconds"
 	metricSeriesDropped  = "cloudflare_telemetry_series_dropped_total"
 
 	defaultMaxSeriesPerFamily = 5000
 )
-
-type sourceHealth struct {
-	lastSuccess time.Time
-	lastError   string
-	inError     bool
-	errorCount  int64
-	successes   int64
-}
 
 type metricSeries struct {
 	labels map[string]string
@@ -50,40 +41,18 @@ type metricFamily struct {
 	series     map[string]*metricSeries
 }
 
-// PrometheusSink is a thread-safe Prometheus/OpenMetrics HTTP exposition server
-// exposing /metrics (configurable) and /healthz.
+// PrometheusSink is a thread-safe in-process Prometheus/OpenMetrics metric store
+// exposing MetricsHandler() for mounting on internal/health.Server.
 type PrometheusSink struct {
-	listenAddr string
-	path       string
-
 	mu           sync.RWMutex
 	families     map[string]*metricFamily
-	sources      map[string]*sourceHealth
 	sourceGauges map[string]map[string]struct{}
-
-	srvMu sync.Mutex
-	srv   *http.Server
-	addr  string
 }
 
 // NewPrometheusSink creates a PrometheusSink from config.
-func NewPrometheusSink(cfg config.PrometheusSinkConfig) *PrometheusSink {
-	listenAddr := strings.TrimSpace(cfg.ListenAddr)
-	if listenAddr == "" {
-		listenAddr = ":9108"
-	}
-	path := strings.TrimSpace(cfg.Path)
-	if path == "" {
-		path = "/metrics"
-	}
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
+func NewPrometheusSink(_ config.PrometheusSinkConfig) *PrometheusSink {
 	s := &PrometheusSink{
-		listenAddr:   listenAddr,
-		path:         path,
 		families:     make(map[string]*metricFamily),
-		sources:      make(map[string]*sourceHealth),
 		sourceGauges: make(map[string]map[string]struct{}),
 	}
 	s.SetBuildInfo("unknown")
@@ -118,6 +87,80 @@ func (s *PrometheusSink) SetBuildInfo(version string) {
 // Name returns the sink identifier.
 func (s *PrometheusSink) Name() string {
 	return "prometheus"
+}
+
+// InitSources pre-initializes poll error counters to zero for every active source
+// so PromQL increase() alerts fire on the first error after restart.
+func (s *PrometheusSink) InitSources(names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	errFam := s.getOrCreateFamilyLocked(
+		metricPollErrors,
+		"Total number of Cloudflare telemetry fetch/poll errors by source.",
+		model.MetricCounter,
+	)
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		labels := map[string]string{"source": name}
+		key := canonicalLabelKey(labels)
+		if _, ok := errFam.series[key]; !ok {
+			errFam.series[key] = &metricSeries{labels: labels}
+		}
+	}
+}
+
+// InitSinks pre-initializes sink delivery and checkpoint operation counters to zero.
+func (s *PrometheusSink) InitSinks(specs []SinkSpec) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delivFam := s.getOrCreateFamilyLocked(
+		metricSinkDeliveries,
+		"Total number of Cloudflare telemetry sink batch deliveries by sink, signal, required, and status.",
+		model.MetricCounter,
+	)
+	for _, spec := range specs {
+		if spec.Name == "" || spec.Signal == "" {
+			continue
+		}
+		reqStr := "false"
+		if spec.Required {
+			reqStr = "true"
+		}
+		for _, status := range []string{"ok", "error"} {
+			labels := map[string]string{
+				"sink":     spec.Name,
+				"signal":   spec.Signal,
+				"required": reqStr,
+				"status":   status,
+			}
+			key := canonicalLabelKey(labels)
+			if _, ok := delivFam.series[key]; !ok {
+				delivFam.series[key] = &metricSeries{labels: labels}
+			}
+		}
+	}
+
+	cpFam := s.getOrCreateFamilyLocked(
+		metricCheckpointOps,
+		"Total number of Cloudflare telemetry checkpoint operations by op and status.",
+		model.MetricCounter,
+	)
+	for _, op := range []string{"get", "set"} {
+		for _, status := range []string{"ok", "error"} {
+			labels := map[string]string{
+				"op":     op,
+				"status": status,
+			}
+			key := canonicalLabelKey(labels)
+			if _, ok := cpFam.series[key]; !ok {
+				cpFam.series[key] = &metricSeries{labels: labels}
+			}
+		}
+	}
 }
 
 // WriteMetrics accumulates counter deltas monotonically and replaces gauge series per call.
@@ -226,18 +269,9 @@ func (s *PrometheusSink) writeMetricsLocked(source string, samples []model.Metri
 	}
 }
 
-// RecordPollResult updates internal exporter health metrics for a source poll.
-func (s *PrometheusSink) RecordPollResult(source string, err error) {
-	if source == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.recordPollResultLocked(source, err)
-}
-
-// RecordSourcePoll updates source poll health, event totals, and last poll duration metrics.
-func (s *PrometheusSink) RecordSourcePoll(source string, events int, duration time.Duration, err error) {
+// RecordSourcePoll updates source poll duration, ingested event totals, fetch/poll
+// error counter (only when pollErr != nil), and last success timestamp (only when cycleOK).
+func (s *PrometheusSink) RecordSourcePoll(source string, events int, duration time.Duration, pollErr error, cycleOK bool) {
 	if source == "" {
 		return
 	}
@@ -247,7 +281,33 @@ func (s *PrometheusSink) RecordSourcePoll(source string, events int, duration ti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.recordPollResultLocked(source, err)
+	errFam := s.getOrCreateFamilyLocked(
+		metricPollErrors,
+		"Total number of Cloudflare telemetry fetch/poll errors by source.",
+		model.MetricCounter,
+	)
+	errSeries, ok := errFam.series[key]
+	if !ok {
+		errSeries = &metricSeries{labels: copyLabels(labels)}
+		errFam.series[key] = errSeries
+	}
+	if pollErr != nil {
+		errSeries.value++
+	}
+
+	if cycleOK {
+		tsFam := s.getOrCreateFamilyLocked(
+			metricLastSuccessTS,
+			"Unix timestamp of the last successful Cloudflare telemetry poll by source.",
+			model.MetricGauge,
+		)
+		tsSeries, ok := tsFam.series[key]
+		if !ok {
+			tsSeries = &metricSeries{labels: copyLabels(labels)}
+			tsFam.series[key] = tsSeries
+		}
+		tsSeries.value = float64(time.Now().UTC().Unix())
+	}
 
 	durFam := s.getOrCreateFamilyLocked(
 		metricPollDuration,
@@ -276,9 +336,72 @@ func (s *PrometheusSink) RecordSourcePoll(source string, events int, duration ti
 	}
 }
 
-// RecordSinkDelivery updates per-sink event delivery counters partitioned by status (ok|error).
-func (s *PrometheusSink) RecordSinkDelivery(sink string, events int, err error) {
-	if sink == "" {
+// RecordSinkDelivery updates cloudflare_telemetry_sink_deliveries_total across
+// all signals and keeps cloudflare_telemetry_sink_events_total scoped to logs.
+func (s *PrometheusSink) RecordSinkDelivery(ev DeliveryEvent) {
+	if ev.Sink == "" {
+		return
+	}
+	status := "ok"
+	if ev.Err != nil {
+		status = "error"
+	}
+	reqStr := "false"
+	if ev.Required {
+		reqStr = "true"
+	}
+	signal := ev.Signal
+	if signal == "" {
+		signal = "logs"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delivLabels := map[string]string{
+		"sink":     ev.Sink,
+		"signal":   signal,
+		"required": reqStr,
+		"status":   status,
+	}
+	delivKey := canonicalLabelKey(delivLabels)
+	delivFam := s.getOrCreateFamilyLocked(
+		metricSinkDeliveries,
+		"Total number of Cloudflare telemetry sink batch deliveries by sink, signal, required, and status.",
+		model.MetricCounter,
+	)
+	delivSer, ok := delivFam.series[delivKey]
+	if !ok {
+		delivSer = &metricSeries{labels: delivLabels}
+		delivFam.series[delivKey] = delivSer
+	}
+	delivSer.value++
+
+	if signal == "logs" {
+		evLabels := map[string]string{
+			"sink":   ev.Sink,
+			"status": status,
+		}
+		evKey := canonicalLabelKey(evLabels)
+		evFam := s.getOrCreateFamilyLocked(
+			metricSinkEvents,
+			"Total number of Cloudflare telemetry log events delivered by sink and status.",
+			model.MetricCounter,
+		)
+		evSer, ok := evFam.series[evKey]
+		if !ok {
+			evSer = &metricSeries{labels: evLabels}
+			evFam.series[evKey] = evSer
+		}
+		if ev.ItemCount > 0 {
+			evSer.value += float64(ev.ItemCount)
+		}
+	}
+}
+
+// RecordCheckpointOp records a checkpoint get or set operation outcome.
+func (s *PrometheusSink) RecordCheckpointOp(op string, err error) {
+	if op == "" {
 		return
 	}
 	status := "ok"
@@ -286,7 +409,7 @@ func (s *PrometheusSink) RecordSinkDelivery(sink string, events int, err error) 
 		status = "error"
 	}
 	labels := map[string]string{
-		"sink":   sink,
+		"op":     op,
 		"status": status,
 	}
 	key := canonicalLabelKey(labels)
@@ -295,65 +418,44 @@ func (s *PrometheusSink) RecordSinkDelivery(sink string, events int, err error) 
 	defer s.mu.Unlock()
 
 	fam := s.getOrCreateFamilyLocked(
-		metricSinkEvents,
-		"Total number of Cloudflare telemetry log events delivered by sink and status.",
+		metricCheckpointOps,
+		"Total number of Cloudflare telemetry checkpoint operations by op and status.",
 		model.MetricCounter,
 	)
 	ser, ok := fam.series[key]
 	if !ok {
-		ser = &metricSeries{labels: copyLabels(labels)}
+		ser = &metricSeries{labels: labels}
 		fam.series[key] = ser
 	}
-	if events > 0 {
-		ser.value += float64(events)
-	}
+	ser.value++
 }
 
-func (s *PrometheusSink) recordPollResultLocked(source string, err error) {
-	labels := map[string]string{"source": source}
-	key := canonicalLabelKey(labels)
-
-	sh, ok := s.sources[source]
-	if !ok {
-		sh = &sourceHealth{}
-		s.sources[source] = sh
-	}
-
-	errFam := s.getOrCreateFamilyLocked(
-		metricPollErrors,
-		"Total number of Cloudflare telemetry poll errors by source.",
-		model.MetricCounter,
-	)
-	errSeries, ok := errFam.series[key]
-	if !ok {
-		errSeries = &metricSeries{labels: copyLabels(labels)}
-		errFam.series[key] = errSeries
-	}
-	if err != nil {
-		errSeries.value++
-		sh.inError = true
-		sh.lastError = err.Error()
-		sh.errorCount++
+// RecordLossEvent records a lossy-boundary event (truncated, window_clamped,
+// host_overflow, dedupe_evict, poll_overrun).
+func (s *PrometheusSink) RecordLossEvent(source, reason string, n float64) {
+	if source == "" || reason == "" || n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) {
 		return
 	}
-
-	now := time.Now().UTC()
-	sh.inError = false
-	sh.lastError = ""
-	sh.lastSuccess = now
-	sh.successes++
-
-	tsFam := s.getOrCreateFamilyLocked(
-		metricLastSuccessTS,
-		"Unix timestamp of the last successful Cloudflare telemetry poll by source.",
-		model.MetricGauge,
-	)
-	tsSeries, ok := tsFam.series[key]
-	if !ok {
-		tsSeries = &metricSeries{labels: copyLabels(labels)}
-		tsFam.series[key] = tsSeries
+	labels := map[string]string{
+		"source": source,
+		"reason": reason,
 	}
-	tsSeries.value = float64(now.Unix())
+	key := canonicalLabelKey(labels)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fam := s.getOrCreateFamilyLocked(
+		metricLossEvents,
+		"Total number of Cloudflare telemetry lossy-boundary events by source and reason.",
+		model.MetricCounter,
+	)
+	ser, ok := fam.series[key]
+	if !ok {
+		ser = &metricSeries{labels: labels}
+		fam.series[key] = ser
+	}
+	ser.value += n
 }
 
 func (s *PrometheusSink) getOrCreateFamilyLocked(name, help string, mType model.MetricType) *metricFamily {
@@ -372,16 +474,14 @@ func (s *PrometheusSink) getOrCreateFamilyLocked(name, help string, mType model.
 	return fam
 }
 
-// Handler returns the HTTP handler serving the metrics endpoint and /healthz.
-func (s *PrometheusSink) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(s.path, s.handleMetrics)
-	mux.HandleFunc("/healthz", s.handleHealthz)
-	return mux
+// MetricsHandler returns an http.Handler serving Prometheus text exposition format.
+func (s *PrometheusSink) MetricsHandler() http.Handler {
+	return http.HandlerFunc(s.handleMetrics)
 }
 
 func (s *PrometheusSink) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -391,70 +491,6 @@ func (s *PrometheusSink) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write([]byte(s.Render()))
-}
-
-type healthzSourceStatus struct {
-	Status      string `json:"status"`
-	LastSuccess string `json:"last_success,omitempty"`
-	LastError   string `json:"last_error,omitempty"`
-	Errors      int64  `json:"errors"`
-}
-
-type healthzResponse struct {
-	Status  string                         `json:"status"`
-	Sources map[string]healthzSourceStatus `json:"sources,omitempty"`
-}
-
-func (s *PrometheusSink) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	s.mu.RLock()
-	tracked := len(s.sources)
-	inErrorCount := 0
-	var totalSuccesses, totalErrors int64
-	var sourcesOut map[string]healthzSourceStatus
-	if tracked > 0 {
-		sourcesOut = make(map[string]healthzSourceStatus, tracked)
-		for name, sh := range s.sources {
-			totalSuccesses += sh.successes
-			totalErrors += sh.errorCount
-			st := healthzSourceStatus{
-				Status: "ok",
-				Errors: sh.errorCount,
-			}
-			if sh.inError {
-				inErrorCount++
-				st.Status = "error"
-				st.LastError = "poll_failed"
-			}
-			if !sh.lastSuccess.IsZero() {
-				st.LastSuccess = sh.lastSuccess.UTC().Format(time.RFC3339)
-			}
-			sourcesOut[name] = st
-		}
-	}
-	s.mu.RUnlock()
-
-	unhealthy := tracked > 0 && (inErrorCount == tracked || (totalSuccesses == 0 && totalErrors > 0))
-	statusCode := http.StatusOK
-	resp := healthzResponse{
-		Status:  "ok",
-		Sources: sourcesOut,
-	}
-	if unhealthy {
-		statusCode = http.StatusServiceUnavailable
-		resp.Status = "unhealthy"
-	}
-
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(statusCode)
-	if r.Method == http.MethodHead {
-		return
-	}
-	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // Render formats all stored metric families in Prometheus text exposition format.
@@ -511,60 +547,6 @@ func (s *PrometheusSink) Render() string {
 		}
 	}
 	return b.String()
-}
-
-// Start binds the configured listen address and starts serving HTTP requests in the background.
-func (s *PrometheusSink) Start(ctx context.Context) error {
-	s.srvMu.Lock()
-	if s.srv != nil {
-		s.srvMu.Unlock()
-		return errors.New("prometheus server already started")
-	}
-
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", s.listenAddr)
-	if err != nil {
-		s.srvMu.Unlock()
-		return fmt.Errorf("listen %s: %w", s.listenAddr, err)
-	}
-
-	srv := &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-	s.srv = srv
-	s.addr = ln.Addr().String()
-	s.srvMu.Unlock()
-
-	go func() {
-		_ = srv.Serve(ln)
-	}()
-	return nil
-}
-
-// Addr returns the bound listener address after Start succeeds, or the configured address.
-func (s *PrometheusSink) Addr() string {
-	s.srvMu.Lock()
-	defer s.srvMu.Unlock()
-	if s.addr != "" {
-		return s.addr
-	}
-	return s.listenAddr
-}
-
-// Shutdown gracefully stops the HTTP server.
-func (s *PrometheusSink) Shutdown(ctx context.Context) error {
-	s.srvMu.Lock()
-	srv := s.srv
-	s.srv = nil
-	s.srvMu.Unlock()
-	if srv == nil {
-		return nil
-	}
-	return srv.Shutdown(ctx)
 }
 
 func copyLabels(in map[string]string) map[string]string {

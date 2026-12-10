@@ -8,28 +8,37 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 )
+
+const lokiStreamHeaderOverheadBytes = 256
 
 // LokiSink pushes normalized log events to Grafana Loki via /loki/api/v1/push.
 type LokiSink struct {
 	endpoint       string
 	labels         map[string]string
 	tenantID       string
+	headers        map[string]string
 	client         *http.Client
 	maxBatchSize   int
+	maxBatchBytes  int
 	maxAttempts    int
 	retryBaseDelay time.Duration
+
+	redactorMu sync.RWMutex
+	redactor   *httpclient.Redactor
 }
 
 // NewLokiSink creates a native Loki JSON push sink.
-// If client is nil, a default http.Client honoring HTTP_PROXY/NO_PROXY is used.
+// If client is nil, a shared httpclient with 15s timeout is used.
 func NewLokiSink(cfg config.LokiSinkConfig, client *http.Client) *LokiSink {
 	if client == nil {
-		client = defaultHTTPClient()
+		client = defaultSinkHTTPClient(false)
 	}
 	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
 	if endpoint != "" && !strings.HasSuffix(endpoint, "/loki/api/v1/push") {
@@ -42,15 +51,48 @@ func NewLokiSink(cfg config.LokiSinkConfig, client *http.Client) *LokiSink {
 	if _, ok := labels["job"]; !ok {
 		labels["job"] = "cloudflare"
 	}
+	headers := make(map[string]string, len(cfg.Headers))
+	redactor := httpclient.NewRedactor()
+	for k, v := range cfg.Headers {
+		headers[k] = v
+		if httpclient.IsGlobalSecretHeaderName(k) {
+			redactor.Add(v)
+		}
+	}
 	return &LokiSink{
 		endpoint:       endpoint,
 		labels:         labels,
 		tenantID:       strings.TrimSpace(cfg.TenantID),
+		headers:        headers,
 		client:         client,
 		maxBatchSize:   defaultMaxBatchSize,
+		maxBatchBytes:  defaultMaxBatchBytes,
 		maxAttempts:    defaultMaxAttempts,
 		retryBaseDelay: defaultRetryBaseDelay,
+		redactor:       redactor,
 	}
+}
+
+// SetRedactor attaches a shared credential redactor.
+func (s *LokiSink) SetRedactor(r *httpclient.Redactor) {
+	if r == nil {
+		return
+	}
+	for k, v := range s.headers {
+		if httpclient.IsGlobalSecretHeaderName(k) {
+			r.Add(v)
+		}
+	}
+	s.redactorMu.Lock()
+	s.redactor = r
+	s.redactorMu.Unlock()
+}
+
+func (s *LokiSink) currentRedactor() *httpclient.Redactor {
+	s.redactorMu.RLock()
+	r := s.redactor
+	s.redactorMu.RUnlock()
+	return r
 }
 
 // Name returns the sink identifier.
@@ -61,6 +103,14 @@ func (s *LokiSink) Name() string {
 type lokiEntry struct {
 	tsNano int64
 	line   string
+}
+
+type lokiFormattedEvent struct {
+	streamLabels map[string]string
+	streamKey    string
+	tsNano       int64
+	line         string
+	encodedSize  int
 }
 
 type lokiStreamBucket struct {
@@ -78,7 +128,8 @@ type lokiStream struct {
 }
 
 // WriteLogs groups events by low-cardinality stream labels, sorts entries
-// chronologically per stream, and pushes them to Loki in bounded batches with retry.
+// chronologically, slices into count- and byte-bounded batches (accounting for
+// JSON-escaped line lengths + stream label overhead), and pushes to Loki.
 func (s *LokiSink) WriteLogs(ctx context.Context, events []model.LogEvent) error {
 	if len(events) == 0 || s.endpoint == "" {
 		return nil
@@ -87,6 +138,10 @@ func (s *LokiSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 	batchSize := s.maxBatchSize
 	if batchSize <= 0 {
 		batchSize = defaultMaxBatchSize
+	}
+	batchBytes := s.maxBatchBytes
+	if batchBytes <= 0 {
+		batchBytes = defaultMaxBatchBytes
 	}
 
 	now := time.Now().UTC()
@@ -101,23 +156,8 @@ func (s *LokiSink) WriteLogs(ctx context.Context, events []model.LogEvent) error
 		return ordered[i].Timestamp.Before(ordered[j].Timestamp)
 	})
 
-	for start := 0; start < len(ordered); start += batchSize {
-		end := start + batchSize
-		if end > len(ordered) {
-			end = len(ordered)
-		}
-		if err := s.pushBatch(ctx, ordered[start:end]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *LokiSink) pushBatch(ctx context.Context, events []model.LogEvent) error {
-	buckets := make(map[string]*lokiStreamBucket)
-	streamKeys := make([]string, 0)
-
-	for _, ev := range events {
+	formatted := make([]lokiFormattedEvent, 0, len(ordered))
+	for _, ev := range ordered {
 		streamLabels := make(map[string]string, len(s.labels)+2)
 		for k, v := range s.labels {
 			streamLabels[k] = v
@@ -128,26 +168,52 @@ func (s *LokiSink) pushBatch(ctx context.Context, events []model.LogEvent) error
 		if ev.Zone != "" {
 			streamLabels["zone"] = ev.Zone
 		}
-
 		key := canonicalLabelKey(streamLabels)
-		b, ok := buckets[key]
-		if !ok {
-			b = &lokiStreamBucket{labels: streamLabels}
-			buckets[key] = b
-			streamKeys = append(streamKeys, key)
-		}
-
-		ts := ev.Timestamp
-		if ts.IsZero() {
-			ts = time.Now().UTC()
-		}
-		line, err := formatLokiLine(ev, ts)
+		line, err := formatLokiLine(ev, ev.Timestamp)
 		if err != nil {
 			return fmt.Errorf("marshal loki log line: %w", err)
 		}
+		tsNano := ev.Timestamp.UTC().UnixNano()
+		pairBytes, err := json.Marshal([2]string{strconv.FormatInt(tsNano, 10), line})
+		if err != nil {
+			return fmt.Errorf("estimate loki entry size: %w", err)
+		}
+		// Include per-stream label overhead margin so multi-stream batches stay safely below Loki's 4 MiB limit.
+		estSize := len(pairBytes) + 2 + lokiStreamHeaderOverheadBytes
+		formatted = append(formatted, lokiFormattedEvent{
+			streamLabels: streamLabels,
+			streamKey:    key,
+			tsNano:       tsNano,
+			line:         line,
+			encodedSize:  estSize,
+		})
+	}
+
+	batches := sliceBatches(formatted, batchSize, batchBytes, func(item lokiFormattedEvent) int {
+		return item.encodedSize
+	})
+	for _, batch := range batches {
+		if err := s.pushFormattedBatch(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *LokiSink) pushFormattedBatch(ctx context.Context, items []lokiFormattedEvent) error {
+	buckets := make(map[string]*lokiStreamBucket)
+	streamKeys := make([]string, 0)
+
+	for _, item := range items {
+		b, ok := buckets[item.streamKey]
+		if !ok {
+			b = &lokiStreamBucket{labels: item.streamLabels}
+			buckets[item.streamKey] = b
+			streamKeys = append(streamKeys, item.streamKey)
+		}
 		b.entries = append(b.entries, lokiEntry{
-			tsNano: ts.UTC().UnixNano(),
-			line:   line,
+			tsNano: item.tsNano,
+			line:   item.line,
 		})
 	}
 
@@ -174,12 +240,18 @@ func (s *LokiSink) pushBatch(ctx context.Context, events []model.LogEvent) error
 		return fmt.Errorf("marshal loki push request: %w", err)
 	}
 
-	var headers map[string]string
+	headers := make(map[string]string, len(s.headers)+1)
+	for k, v := range s.headers {
+		if s.tenantID != "" && strings.EqualFold(k, "X-Scope-OrgID") {
+			continue
+		}
+		headers[k] = v
+	}
 	if s.tenantID != "" {
-		headers = map[string]string{"X-Scope-OrgID": s.tenantID}
+		headers["X-Scope-OrgID"] = s.tenantID
 	}
 
-	return postJSONWithRetry(ctx, s.client, "loki", s.endpoint, headers, payload, s.maxAttempts, s.retryBaseDelay)
+	return postJSONWithRetry(ctx, s.client, "loki", s.endpoint, headers, payload, s.maxAttempts, s.retryBaseDelay, s.currentRedactor())
 }
 
 func formatLokiLine(ev model.LogEvent, ts time.Time) (string, error) {

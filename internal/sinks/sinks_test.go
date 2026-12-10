@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 )
 
@@ -298,7 +299,7 @@ func TestLokiSink_GroupingChronologicalSortAndLineFormat(t *testing.T) {
 	}
 }
 
-func TestPrometheusSink_ExpositionAndHealthz(t *testing.T) {
+func TestPrometheusSink_ExpositionAndMetricsHandler(t *testing.T) {
 	sink := NewPrometheusSink(config.PrometheusSinkConfig{
 		Enabled:    true,
 		ListenAddr: "127.0.0.1:0",
@@ -339,21 +340,11 @@ func TestPrometheusSink_ExpositionAndHealthz(t *testing.T) {
 		t.Fatalf("WriteMetrics error: %v", err)
 	}
 
-	sink.RecordPollResult("firewall_events", nil)
-	sink.RecordPollResult("audit_logs", errors.New("rate limited"))
+	sink.RecordSourcePoll("firewall_events", 0, 100*time.Millisecond, nil, true)
+	sink.RecordSourcePoll("audit_logs", 0, 200*time.Millisecond, errors.New("rate limited"), false)
 
-	ts := httptest.NewServer(sink.Handler())
+	ts := httptest.NewServer(sink.MetricsHandler())
 	defer ts.Close()
-
-	// Check /healthz
-	hResp, err := http.Get(ts.URL + "/healthz")
-	if err != nil {
-		t.Fatalf("GET /healthz error: %v", err)
-	}
-	defer hResp.Body.Close()
-	if hResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on /healthz, got %d", hResp.StatusCode)
-	}
 
 	// Check /metrics
 	mResp, err := http.Get(ts.URL + "/metrics")
@@ -391,17 +382,6 @@ func TestPrometheusSink_ExpositionAndHealthz(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\nfull output:\n%s", want, body)
 		}
-	}
-
-	// Verify Start and Shutdown lifecycle
-	ctx := context.Background()
-	if err := sink.Start(ctx); err != nil {
-		t.Fatalf("Start error: %v", err)
-	}
-	shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := sink.Shutdown(shutdownCtx); err != nil {
-		t.Fatalf("Shutdown error: %v", err)
 	}
 }
 
@@ -468,17 +448,17 @@ func TestFanout_AggregatesErrorsAndFansOutAll(t *testing.T) {
 
 	f := NewFanout([]LogSink{l1, l2}, []MetricSink{m1, m2})
 
-	err := f.WriteLogs(context.Background(), []model.LogEvent{{Dataset: "firewall"}})
-	if err == nil || !strings.Contains(err.Error(), "l1") || !strings.Contains(err.Error(), "boom") {
-		t.Fatalf("expected aggregated log error mentioning l1, got %v", err)
+	res := f.WriteLogs(context.Background(), []model.LogEvent{{Dataset: "firewall"}})
+	if res.RequiredErr == nil || !strings.Contains(res.RequiredErr.Error(), "l1") || !strings.Contains(res.RequiredErr.Error(), "boom") {
+		t.Fatalf("expected aggregated log error mentioning l1, got %+v", res)
 	}
 	if l1.count != 1 || l2.count != 1 {
 		t.Fatalf("expected both log sinks to receive event, got l1=%d l2=%d", l1.count, l2.count)
 	}
 
-	err = f.WriteMetrics(context.Background(), []model.MetricSample{{Name: "m", Value: 1}})
-	if err == nil || !strings.Contains(err.Error(), "m1") || !strings.Contains(err.Error(), "fail") {
-		t.Fatalf("expected aggregated metric error mentioning m1, got %v", err)
+	res = f.WriteMetrics(context.Background(), []model.MetricSample{{Name: "m", Value: 1}})
+	if res.RequiredErr == nil || !strings.Contains(res.RequiredErr.Error(), "m1") || !strings.Contains(res.RequiredErr.Error(), "fail") {
+		t.Fatalf("expected aggregated metric error mentioning m1, got %+v", res)
 	}
 	if m1.count != 1 || m2.count != 1 {
 		t.Fatalf("expected both metric sinks to receive sample, got m1=%d m2=%d", m1.count, m2.count)
@@ -643,7 +623,7 @@ func TestOTLPSink_BatchingAndRetry429(t *testing.T) {
 	}
 }
 
-func TestPrometheusSink_HealthzAndBuildInfo(t *testing.T) {
+func TestPrometheusSink_BuildInfoAndZeroInit(t *testing.T) {
 	sink := NewPrometheusSink(config.PrometheusSinkConfig{
 		Enabled:    true,
 		ListenAddr: "127.0.0.1:0",
@@ -655,88 +635,66 @@ func TestPrometheusSink_HealthzAndBuildInfo(t *testing.T) {
 		t.Fatalf("expected default cloudflare_telemetry_info gauge, got:\n%s", rendered)
 	}
 
-	sink.SetBuildInfo("v0.2.0")
+	sink.SetBuildInfo("v0.3.0")
+	sink.InitSources([]string{"firewall_events", "tunnel_status"})
+	sink.InitSinks([]SinkSpec{
+		{Name: "loki", Signal: "logs", Required: true},
+		{Name: "webhook", Signal: "logs", Required: false},
+	})
+	sink.RecordCheckpointOp("get", nil)
+	sink.RecordCheckpointOp("set", errors.New("disk full"))
+	sink.RecordLossEvent("firewall_events", "truncated", 2)
+
 	rendered := sink.Render()
-	if !strings.Contains(rendered, `cloudflare_telemetry_info{version="v0.2.0"} 1`) {
-		t.Fatalf("expected updated cloudflare_telemetry_info gauge, got:\n%s", rendered)
+	for _, want := range []string{
+		`cloudflare_telemetry_info{version="v0.3.0"} 1`,
+		`cloudflare_telemetry_poll_errors_total{source="firewall_events"} 0`,
+		`cloudflare_telemetry_poll_errors_total{source="tunnel_status"} 0`,
+		`cloudflare_telemetry_sink_deliveries_total{required="true",signal="logs",sink="loki",status="ok"} 0`,
+		`cloudflare_telemetry_sink_deliveries_total{required="true",signal="logs",sink="loki",status="error"} 0`,
+		`cloudflare_telemetry_sink_deliveries_total{required="false",signal="logs",sink="webhook",status="error"} 0`,
+		`cloudflare_telemetry_checkpoint_operations_total{op="get",status="ok"} 1`,
+		`cloudflare_telemetry_checkpoint_operations_total{op="set",status="error"} 1`,
+		`cloudflare_telemetry_loss_events_total{reason="truncated",source="firewall_events"} 2`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered missing %q\ngot:\n%s", want, rendered)
+		}
 	}
 	if strings.Contains(rendered, `version="unknown"`) {
 		t.Fatalf("expected previous build info series to be replaced, got:\n%s", rendered)
 	}
-
-	ts := httptest.NewServer(sink.Handler())
-	defer ts.Close()
-
-	checkHealthz := func(wantCode int, wantStatus string) {
-		t.Helper()
-		resp, err := http.Get(ts.URL + "/healthz")
-		if err != nil {
-			t.Fatalf("GET /healthz: %v", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != wantCode {
-			t.Fatalf("GET /healthz status = %d, want %d", resp.StatusCode, wantCode)
-		}
-		var payload healthzResponse
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-			t.Fatalf("decode /healthz JSON: %v", err)
-		}
-		if payload.Status != wantStatus {
-			t.Fatalf("GET /healthz JSON status = %q, want %q", payload.Status, wantStatus)
-		}
-	}
-
-	// 1. Initial startup (no polls yet) -> 200 OK.
-	checkHealthz(http.StatusOK, "ok")
-
-	// 2. Single source fails (zero successes, errors > 0) -> 503 Service Unavailable.
-	sink.RecordPollResult("firewall_events", errors.New("upstream 502"))
-	checkHealthz(http.StatusServiceUnavailable, "unhealthy")
-
-	// 3. Second source succeeds -> 200 OK.
-	sink.RecordPollResult("audit_logs", nil)
-	checkHealthz(http.StatusOK, "ok")
-
-	// 4. All tracked sources now have latest poll in error -> 503 Service Unavailable.
-	sink.RecordPollResult("audit_logs", errors.New("timeout"))
-	checkHealthz(http.StatusServiceUnavailable, "unhealthy")
-
-	// 5. One source recovers -> 200 OK.
-	sink.RecordPollResult("firewall_events", nil)
-	checkHealthz(http.StatusOK, "ok")
 }
 
-func TestFanout_DeliveryObserver(t *testing.T) {
+func TestFanout_DeliveryObserverAndOptionalIsolation(t *testing.T) {
 	l1 := &stubLogSink{name: "loki"}
 	l2 := &stubLogSink{name: "syslog", err: errors.New("connection refused")}
 
-	type obsCall struct {
-		sink   string
-		events int
-		dur    time.Duration
-		err    error
-	}
-	var calls []obsCall
-
-	f := NewFanout([]LogSink{l1, l2}, nil)
-	f.SetDeliveryObserver(func(sinkName string, eventCount int, duration time.Duration, err error) {
-		calls = append(calls, obsCall{sink: sinkName, events: eventCount, dur: duration, err: err})
+	var calls []DeliveryEvent
+	f := NewFanout(nil, nil)
+	f.AddLogSink(l1, true)
+	f.AddLogSink(l2, false)
+	f.SetDeliveryObserver(func(_ context.Context, ev DeliveryEvent) {
+		calls = append(calls, ev)
 	})
 
-	err := f.WriteLogs(context.Background(), []model.LogEvent{
+	res := f.WriteLogs(context.Background(), []model.LogEvent{
 		{Dataset: "firewall", Message: "ev1"},
 		{Dataset: "firewall", Message: "ev2"},
 	})
-	if err == nil {
-		t.Fatal("expected error from failing sink")
+	if res.RequiredErr != nil {
+		t.Fatalf("optional sink failure must not populate RequiredErr: %v", res.RequiredErr)
+	}
+	if res.OptionalErr == nil || !strings.Contains(res.OptionalErr.Error(), "syslog") {
+		t.Fatalf("expected OptionalErr mentioning syslog, got %v", res.OptionalErr)
 	}
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 observer calls, got %d", len(calls))
 	}
-	if calls[0].sink != "loki" || calls[0].events != 2 || calls[0].err != nil {
+	if calls[0].Sink != "loki" || calls[0].Signal != "logs" || !calls[0].Required || calls[0].ItemCount != 2 || calls[0].Err != nil {
 		t.Errorf("unexpected call[0]: %+v", calls[0])
 	}
-	if calls[1].sink != "syslog" || calls[1].events != 2 || calls[1].err == nil {
+	if calls[1].Sink != "syslog" || calls[1].Signal != "logs" || calls[1].Required || calls[1].ItemCount != 2 || calls[1].Err == nil {
 		t.Errorf("unexpected call[1]: %+v", calls[1])
 	}
 }
@@ -748,13 +706,14 @@ func TestPrometheusSink_RecordSourcePollAndSinkDelivery(t *testing.T) {
 		Path:       "/metrics",
 	})
 
-	sink.RecordSourcePoll("firewall_events", 12, 250*time.Millisecond, nil)
-	sink.RecordSourcePoll("firewall_events", 8, 500*time.Millisecond, nil)
-	sink.RecordSourcePoll("audit_logs", 0, 1500*time.Millisecond, errors.New("429"))
+	sink.RecordSourcePoll("firewall_events", 12, 250*time.Millisecond, nil, true)
+	sink.RecordSourcePoll("firewall_events", 8, 500*time.Millisecond, nil, true)
+	sink.RecordSourcePoll("audit_logs", 0, 1500*time.Millisecond, errors.New("429"), false)
 
-	sink.RecordSinkDelivery("loki", 20, nil)
-	sink.RecordSinkDelivery("syslog", 5, errors.New("timeout"))
-	sink.RecordSinkDelivery("syslog", 3, errors.New("timeout"))
+	sink.RecordSinkDelivery(DeliveryEvent{Sink: "loki", Signal: "logs", ItemCount: 20, Required: true})
+	sink.RecordSinkDelivery(DeliveryEvent{Sink: "syslog", Signal: "logs", ItemCount: 5, Required: true, Err: errors.New("timeout")})
+	sink.RecordSinkDelivery(DeliveryEvent{Sink: "syslog", Signal: "logs", ItemCount: 3, Required: true, Err: errors.New("timeout")})
+	sink.RecordSinkDelivery(DeliveryEvent{Sink: "otlp", Signal: "metrics", ItemCount: 10, Required: false, Err: errors.New("503")})
 
 	rendered := sink.Render()
 	for _, want := range []string{
@@ -767,18 +726,22 @@ func TestPrometheusSink_RecordSourcePollAndSinkDelivery(t *testing.T) {
 		"# TYPE cloudflare_telemetry_sink_events_total counter",
 		`cloudflare_telemetry_sink_events_total{sink="loki",status="ok"} 20`,
 		`cloudflare_telemetry_sink_events_total{sink="syslog",status="error"} 8`,
+		`cloudflare_telemetry_sink_deliveries_total{required="false",signal="metrics",sink="otlp",status="error"} 1`,
 		`cloudflare_telemetry_poll_errors_total{source="audit_logs"} 1`,
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("metrics output missing %q\nfull output:\n%s", want, rendered)
 		}
 	}
+	if strings.Contains(rendered, `cloudflare_telemetry_sink_events_total{sink="otlp"`) {
+		t.Errorf("sink_events_total must stay scoped to logs only:\n%s", rendered)
+	}
 }
 
 func TestPrometheusSink_ClearsStaleGaugeLabelsPerWrite(t *testing.T) {
 	sink := NewPrometheusSink(config.PrometheusSinkConfig{Enabled: true})
 	sink.SetBuildInfo("v0.1.0")
-	sink.RecordSourcePoll("tunnel_status", 1, 50*time.Millisecond, nil)
+	sink.RecordSourcePoll("tunnel_status", 1, 50*time.Millisecond, nil, true)
 
 	err := sink.WriteMetrics(context.Background(), []model.MetricSample{
 		{
@@ -941,23 +904,40 @@ func TestFanout_WriteSourceMetrics(t *testing.T) {
 	f := NewFanout(nil, []MetricSink{prom, plain, failing})
 	ctx := context.Background()
 
-	// Seed a gauge from tunnel_status (failing returns error, prom records it).
-	err := f.WriteSourceMetrics(ctx, "tunnel_status", []model.MetricSample{
+	// 1. Gauge-only batch: failing remote required sink returns RequiredErr, yet prom gauge STILL updates!
+	res := f.WriteSourceMetrics(ctx, "tunnel_status", []model.MetricSample{
 		{Name: "cloudflare_tunnel_up", Type: model.MetricGauge, Labels: map[string]string{"tunnel_name": "hurricane"}, Value: 1},
 	})
-	if err == nil || !strings.Contains(err.Error(), "failing") {
-		t.Fatalf("expected aggregated error from failing sink, got %v", err)
+	if res.RequiredErr == nil || !strings.Contains(res.RequiredErr.Error(), "failing") {
+		t.Fatalf("expected RequiredErr from failing sink, got %+v", res)
+	}
+	if !res.LocalApplied {
+		t.Fatal("expected LocalApplied=true for gauge-only batch even when remote sink fails")
 	}
 	if plain.count != 1 {
 		t.Fatalf("plain sink count = %d, want 1", plain.count)
 	}
+	if !strings.Contains(prom.Render(), `cloudflare_tunnel_up{tunnel_name="hurricane"} 1`) {
+		t.Fatalf("expected prom gauge updated despite remote failure:\n%s", prom.Render())
+	}
 
-	// Zero-sample WriteSourceMetrics must clear prom without calling plain/failing WriteMetrics.
+	// 2. Counter-bearing batch while required remote sink fails: prom counter MUST NOT be incremented!
+	res2 := f.WriteSourceMetrics(ctx, "http_groups", []model.MetricSample{
+		{Name: "cloudflare_zone_requests_total", Type: model.MetricCounter, Labels: map[string]string{"zone": "example.com"}, Value: 10},
+	})
+	if res2.RequiredErr == nil || res2.LocalApplied {
+		t.Fatalf("expected RequiredErr != nil and LocalApplied == false when required remote sink fails on counter batch, got %+v", res2)
+	}
+	if strings.Contains(prom.Render(), "cloudflare_zone_requests_total") {
+		t.Fatalf("prom counter must not mutate when required remote sink failed:\n%s", prom.Render())
+	}
+
+	// 3. Zero-sample WriteSourceMetrics must clear prom without calling plain/failing WriteMetrics.
 	failing.err = nil
 	plainCountBefore := plain.count
-	err = f.WriteSourceMetrics(ctx, "tunnel_status", nil)
-	if err != nil {
-		t.Fatalf("unexpected error on empty WriteSourceMetrics: %v", err)
+	res3 := f.WriteSourceMetrics(ctx, "tunnel_status", nil)
+	if res3.RequiredErr != nil {
+		t.Fatalf("unexpected error on empty WriteSourceMetrics: %v", res3.RequiredErr)
 	}
 	if plain.count != plainCountBefore {
 		t.Fatalf("expected plain MetricSink not to be called on 0 samples, count %d -> %d", plainCountBefore, plain.count)
@@ -998,4 +978,110 @@ func TestPrometheusSink_ConcurrentWriteSourceMetricsAndRender(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestPrometheusSink_MetricsHandlerAndClose(t *testing.T) {
+	sink := NewPrometheusSink(config.PrometheusSinkConfig{
+		Enabled: true,
+	})
+	h := sink.MetricsHandler()
+
+	// GET /metrics -> 200
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", rr.Code)
+	}
+	// HEAD /metrics -> 200 with empty body
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodHead, "/metrics", nil))
+	if rr.Code != http.StatusOK || rr.Body.Len() != 0 {
+		t.Fatalf("HEAD status=%d body=%q", rr.Code, rr.Body.String())
+	}
+	// POST /metrics -> 405
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status = %d, want 405", rr.Code)
+	}
+}
+
+func TestFanout_SinkSpecsWriteMetricsAndClose(t *testing.T) {
+	l1 := &stubLogSink{name: "loki"}
+	m1 := &stubMetricSink{name: "otlp"}
+	m2 := &stubMetricSink{name: "opt_metric", err: errors.New("opt failed")}
+
+	f := NewFanout(nil, nil)
+	f.AddLogSink(l1, true)
+	f.AddMetricSink(m1, true)
+	f.AddMetricSink(m2, false)
+
+	specs := f.SinkSpecs()
+	if len(specs) != 3 {
+		t.Fatalf("SinkSpecs len = %d, want 3: %+v", len(specs), specs)
+	}
+	res := f.WriteMetrics(context.Background(), []model.MetricSample{
+		{Name: "m", Type: model.MetricGauge, Value: 1},
+	})
+	if res.RequiredErr != nil || res.OptionalErr == nil {
+		t.Fatalf("WriteMetrics res = %+v, want RequiredErr=nil OptionalErr!=nil", res)
+	}
+}
+
+func TestOTLPSink_TypesSeverityRedactorAndBatching(t *testing.T) {
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	s := NewOTLPSink(config.OTLPSinkConfig{
+		Enabled:      true,
+		LogsEndpoint: srv.URL + "/v1/logs",
+		ServiceName:  "cf-test",
+		Headers:      map[string]string{"Authorization": "Bearer otlp-secret-123456"},
+	}, srv.Client())
+	s.SetRedactor(httpclient.NewRedactor("otlp-secret-123456"))
+
+	// Exercise all anyValue types and severity mappings.
+	ev := model.LogEvent{
+		Timestamp: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		Dataset:   "firewall",
+		Severity:  "fatal",
+		Message:   "all types",
+		Attributes: map[string]any{
+			"s":   "str",
+			"b":   true,
+			"i":   int(1),
+			"i32": int32(2),
+			"i64": int64(3),
+			"u":   uint(4),
+			"u32": uint32(5),
+			"u64": uint64(6),
+			"f32": float32(1.5),
+			"f64": float64(2.5),
+			"def": struct{ X int }{X: 7},
+		},
+	}
+	for _, sev := range []string{"trace", "debug", "warn", "error", "fatal", "info"} {
+		num, text := mapSeverity(sev)
+		if num == 0 || text == "" {
+			t.Errorf("mapSeverity(%q) = (%d, %q)", sev, num, text)
+		}
+	}
+	// Large events trigger byte-capped splitting (< 2 MiB per batch).
+	bigPayload := strings.Repeat("a", 800*1024)
+	events := []model.LogEvent{
+		ev,
+		{Timestamp: ev.Timestamp, Dataset: "firewall", Severity: "trace", Message: bigPayload},
+		{Timestamp: ev.Timestamp, Dataset: "firewall", Severity: "debug", Message: bigPayload},
+		{Timestamp: ev.Timestamp, Dataset: "firewall", Severity: "error", Message: bigPayload},
+	}
+	if err := s.WriteLogs(context.Background(), events); err != nil {
+		t.Fatalf("WriteLogs: %v", err)
+	}
+	if reqs.Load() < 2 {
+		t.Errorf("expected byte-capped multi-batch OTLP delivery, got %d requests", reqs.Load())
+	}
 }
