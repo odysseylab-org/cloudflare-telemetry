@@ -3,7 +3,12 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"log/slog"
+	"os"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,50 +16,103 @@ import (
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/checkpoint"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/cloudflare"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/health"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/sinks"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/sources"
 )
 
+const (
+	defaultDiscoveryAttempts  = 5
+	defaultDiscoveryBaseDelay = 2 * time.Second
+	defaultDeliveryTimeout    = 45 * time.Second
+	defaultCommitTimeout      = 5 * time.Second
+	maxStartupStagger         = 15 * time.Second
+	maxFetchTimeout           = 3 * time.Minute
+	maxTransientBackoff       = 10 * time.Minute
+	maxAuthBackoff            = 15 * time.Minute
+)
+
+type pollIDContextKey struct{}
+
+// MetricsRecorder captures self-telemetry metrics without coupling Runner to PrometheusSink.
+type MetricsRecorder interface {
+	InitSources(names []string)
+	InitSinks(specs []sinks.SinkSpec)
+	RecordSourcePoll(source string, events int, duration time.Duration, pollErr error, cycleOK bool)
+	RecordSinkDelivery(ev sinks.DeliveryEvent)
+	RecordCheckpointOp(op string, err error)
+	RecordLossEvent(source, reason string, n float64)
+}
+
+// HealthReporter tracks collector lifecycle phase and per-source poll health.
+type HealthReporter interface {
+	RegisterSources(specs []health.SourceSpec)
+	SetPhase(phase health.Phase)
+	RecordPoll(source string, errClass health.ErrorClass)
+	UnhealthySources() []string
+}
+
 // Runner coordinates zone discovery, capability probing, periodic source polling,
 // and fanout dispatch to configured log and metric sinks.
 type Runner struct {
-	cfg    *config.Config
-	client *cloudflare.Client
-	store  checkpoint.Store
-	fanout *sinks.Fanout
-	prom   *sinks.PrometheusSink
-	logger *slog.Logger
+	cfg     *config.Config
+	client  *cloudflare.Client
+	store   checkpoint.Store
+	fanout  *sinks.Fanout
+	metrics MetricsRecorder
+	health  HealthReporter
+	logger  *slog.Logger
 
 	startedAt            time.Time
 	eventsIngested       atomic.Int64
 	sinkDeliveriesOK     atomic.Int64
 	sinkDeliveriesFailed atomic.Int64
+	pollSeq              atomic.Uint64
 
-	healthMu      sync.Mutex
-	sourceHealthy map[string]bool
+	activeSourcesMu   sync.RWMutex
+	activeSourceCount int
+
+	prevErrMu     sync.Mutex
+	prevUnhealthy map[string]bool
+
+	// Injectable hooks for deterministic, fast unit tests.
+	jitterFn           func(source string, interval time.Duration) time.Duration
+	discoveryBaseDelay time.Duration
+	deliveryTimeout    time.Duration
+	commitTimeout      time.Duration
 }
 
-// New constructs a Runner. prom may be nil if the Prometheus sink is disabled.
+// New constructs a Runner. metrics may be nil (including a typed-nil pointer,
+// which is safely normalized to a true nil interface) if Prometheus is disabled.
 func New(
 	cfg *config.Config,
 	client *cloudflare.Client,
 	store checkpoint.Store,
 	fanout *sinks.Fanout,
-	prom *sinks.PrometheusSink,
+	metrics MetricsRecorder,
 	logger *slog.Logger,
 ) *Runner {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if isNilInterface(metrics) {
+		metrics = nil
+	}
 	r := &Runner{
-		cfg:           cfg,
-		client:        client,
-		store:         store,
-		fanout:        fanout,
-		prom:          prom,
-		logger:        logger,
-		sourceHealthy: make(map[string]bool),
+		cfg:                cfg,
+		client:             client,
+		store:              store,
+		fanout:             fanout,
+		metrics:            metrics,
+		health:             health.NewTracker(),
+		logger:             logger,
+		prevUnhealthy:      make(map[string]bool),
+		jitterFn:           deterministicStagger,
+		discoveryBaseDelay: defaultDiscoveryBaseDelay,
+		deliveryTimeout:    defaultDeliveryTimeout,
+		commitTimeout:      defaultCommitTimeout,
 	}
 	if r.fanout != nil {
 		r.fanout.SetDeliveryObserver(r.observeSinkDelivery)
@@ -62,61 +120,158 @@ func New(
 	return r
 }
 
-func (r *Runner) observeSinkDelivery(sinkName string, eventCount int, duration time.Duration, err error) {
-	if r.prom != nil {
-		r.prom.RecordSinkDelivery(sinkName, eventCount, err)
+// SetHealthReporter overrides the default in-memory health.Tracker.
+func (r *Runner) SetHealthReporter(h HealthReporter) {
+	if isNilInterface(h) {
+		return
 	}
-	durationMs := duration.Milliseconds()
-	if err != nil {
+	r.health = h
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func (r *Runner) recordCheckpointOp(op string, err error) {
+	if r.metrics != nil {
+		r.metrics.RecordCheckpointOp(op, err)
+	}
+}
+
+func (r *Runner) recordLossEvent(source, reason string, n float64) {
+	if r.metrics != nil {
+		r.metrics.RecordLossEvent(source, reason, n)
+	}
+}
+
+func (r *Runner) observeSinkDelivery(ctx context.Context, ev sinks.DeliveryEvent) {
+	if r.metrics != nil {
+		r.metrics.RecordSinkDelivery(ev)
+	}
+	durationMs := ev.Duration.Milliseconds()
+	log := r.logger
+	if pid, ok := ctx.Value(pollIDContextKey{}).(string); ok && pid != "" {
+		log = log.With("poll_id", pid)
+	}
+
+	if ev.Err != nil {
 		r.sinkDeliveriesFailed.Add(1)
-		r.logger.Warn("sink delivery failed",
-			"sink", sinkName,
-			"events_attempted", eventCount,
+		log.Warn("sink delivery failed",
+			"sink", ev.Sink,
+			"signal", ev.Signal,
+			"required", ev.Required,
+			"events_attempted", ev.ItemCount,
 			"duration_ms", durationMs,
 			"status", "error",
-			"error", err,
+			"error", ev.Err,
 		)
 		return
 	}
-	r.sinkDeliveriesOK.Add(1)
-	r.logger.Info("sink delivery succeeded",
-		"sink", sinkName,
-		"events_sent", eventCount,
+
+	if ev.Signal == "logs" {
+		r.sinkDeliveriesOK.Add(1)
+	}
+	if ev.Signal == "metrics" || ev.Sink == "prometheus" {
+		log.Debug("sink delivery succeeded",
+			"sink", ev.Sink,
+			"signal", ev.Signal,
+			"required", ev.Required,
+			"items_sent", ev.ItemCount,
+			"duration_ms", durationMs,
+			"status", "ok",
+		)
+		return
+	}
+	log.Info("sink delivery succeeded",
+		"sink", ev.Sink,
+		"signal", ev.Signal,
+		"required", ev.Required,
+		"events_sent", ev.ItemCount,
 		"duration_ms", durationMs,
 		"status", "ok",
 	)
 }
 
-// Run resolves zones, probes capabilities, starts all enabled sources, and blocks until
-// ctx is canceled and all polling goroutines exit cleanly.
+// Run resolves zones, probes capabilities, pre-registers sources/sinks, starts
+// all enabled sources, and blocks until ctx is canceled and workers exit cleanly.
 func (r *Runner) Run(ctx context.Context) error {
 	r.startedAt = time.Now()
+	r.health.SetPhase(health.PhaseStarting)
 
-	zones, err := r.resolveZones(ctx)
-	if err != nil {
-		r.logger.Warn("zone discovery failed; zone-scoped sources will be skipped", "error", err)
+	var (
+		zones          []config.ZoneConfig
+		caps           map[string]*cloudflare.ZoneCapabilities
+		probeFallbacks []string
+	)
+	if r.cfg.AnyZoneSourceEnabled() {
+		var err error
+		zones, err = r.resolveZones(ctx)
+		if err != nil || len(zones) == 0 {
+			r.health.SetPhase(health.PhaseDiscoveryFailed)
+			if err == nil {
+				err = errors.New("no active cloudflare zones discovered for enabled zone sources")
+			}
+			r.logger.Error("zone discovery failed; cannot start enabled zone-scoped sources", "error", err)
+			return fmt.Errorf("zone discovery: %w", err)
+		}
+		caps, probeFallbacks = r.probeCapabilities(ctx, zones)
 	}
 
-	caps := r.probeCapabilities(ctx, zones)
+	// Wire zoneID -> zoneName and op observer directly on checkpoint.Store without wrapping it.
+	if len(zones) > 0 {
+		if zn, ok := r.store.(interface{ SetZoneNames(map[string]string) }); ok {
+			zoneMap := make(map[string]string, len(zones))
+			for _, z := range zones {
+				zoneMap[z.ID] = z.Name
+			}
+			zn.SetZoneNames(zoneMap)
+		}
+	}
+	if obs, ok := r.store.(interface{ SetOpObserver(func(string, error)) }); ok {
+		obs.SetOpObserver(r.recordCheckpointOp)
+	}
+
 	activeSources := r.buildSources(zones, caps)
+
+	sourceSpecs := make([]health.SourceSpec, 0, len(activeSources))
+	sourceNames := make([]string, 0, len(activeSources))
+	for _, src := range activeSources {
+		sourceSpecs = append(sourceSpecs, health.SourceSpec{
+			Name:     src.Name(),
+			Interval: src.Interval(),
+		})
+		sourceNames = append(sourceNames, src.Name())
+	}
+
+	r.activeSourcesMu.Lock()
+	r.activeSourceCount = len(activeSources)
+	r.activeSourcesMu.Unlock()
+
+	r.health.RegisterSources(sourceSpecs)
+	if r.metrics != nil {
+		r.metrics.InitSources(sourceNames)
+		if r.fanout != nil {
+			r.metrics.InitSinks(r.fanout.SinkSpecs())
+		}
+	}
+	r.health.SetPhase(health.PhaseRunning)
+
+	r.logStartupInventory(activeSources, zones, caps, probeFallbacks)
 
 	if len(activeSources) == 0 {
 		r.logger.Warn("no active sources scheduled; waiting for shutdown signal")
 		<-ctx.Done()
 		return nil
 	}
-
-	r.healthMu.Lock()
-	r.sourceHealthy = make(map[string]bool, len(activeSources))
-	for _, src := range activeSources {
-		r.sourceHealthy[src.Name()] = true
-	}
-	r.healthMu.Unlock()
-
-	r.logger.Info("starting cloudflare-telemetry runner",
-		"zones", len(zones),
-		"sources", len(activeSources),
-	)
 
 	var wg sync.WaitGroup
 	for _, src := range activeSources {
@@ -141,6 +296,72 @@ func (r *Runner) Run(ctx context.Context) error {
 	return nil
 }
 
+func (r *Runner) logStartupInventory(
+	activeSources []sources.Source,
+	zones []config.ZoneConfig,
+	caps map[string]*cloudflare.ZoneCapabilities,
+	probeFallbacks []string,
+) {
+	sourceSummary := make([]string, 0, len(activeSources))
+	for _, src := range activeSources {
+		sourceSummary = append(sourceSummary, fmt.Sprintf("%s(%s)", src.Name(), src.Interval()))
+	}
+
+	var sinkSummary []string
+	requiredCount := 0
+	if r.fanout != nil {
+		for _, sp := range r.fanout.SinkSpecs() {
+			sinkSummary = append(sinkSummary, fmt.Sprintf("%s:%s(required=%t)", sp.Name, sp.Signal, sp.Required))
+			if sp.Required {
+				requiredCount++
+			}
+		}
+	}
+
+	proxyActive := os.Getenv("HTTP_PROXY") != "" || os.Getenv("HTTPS_PROXY") != "" ||
+		os.Getenv("http_proxy") != "" || os.Getenv("https_proxy") != ""
+
+	zoneCapsSummary := make([]string, 0, len(zones))
+	for _, z := range zones {
+		if c := caps[z.ID]; c != nil {
+			zoneCapsSummary = append(zoneCapsSummary, fmt.Sprintf("%s(fw=%ds/%ds,http=%ds/%ds)",
+				z.Name,
+				c.FirewallEventsAdaptive.MaxDuration, c.FirewallEventsAdaptive.NotOlderThan,
+				c.HTTPRequestsAdaptiveGroups.MaxDuration, c.HTTPRequestsAdaptiveGroups.NotOlderThan,
+			))
+		} else {
+			zoneCapsSummary = append(zoneCapsSummary, fmt.Sprintf("%s(fallback=24h/24h)", z.Name))
+		}
+	}
+
+	r.logger.Info("starting cloudflare-telemetry runner",
+		"zones", len(zones),
+		"sources", len(activeSources),
+		"active_sources", sourceSummary,
+		"sinks", sinkSummary,
+		"checkpoint_type", r.cfg.Checkpoint.Type,
+		"proxy_active", proxyActive,
+		"zone_capabilities", zoneCapsSummary,
+	)
+
+	if r.fanout != nil && len(sinkSummary) > 0 && requiredCount == 0 {
+		r.logger.Warn("zero registered sinks have required=true; sink outages will not block checkpoints or degrade readiness")
+	}
+	if r.cfg.Sinks.Syslog.Enabled && r.cfg.Sinks.Syslog.TLSInsecureSkipVerify {
+		r.logger.Warn("tls_insecure_skip_verify is enabled on sinks.syslog; TLS certificate verification is disabled")
+	}
+	if r.cfg.Sinks.SplunkHEC.Enabled && r.cfg.Sinks.SplunkHEC.TLSInsecureSkipVerify {
+		r.logger.Warn("tls_insecure_skip_verify is enabled on sinks.splunk_hec; TLS certificate verification is disabled")
+	}
+	if len(probeFallbacks) > 0 {
+		r.logger.Warn("capability probe failed for zones; falling back to 24h maxDuration/notOlderThan bounds",
+			"zones", probeFallbacks)
+	}
+	for _, w := range r.cfg.Warnings {
+		r.logger.Warn("configuration warning", "detail", w)
+	}
+}
+
 func (r *Runner) runHeartbeat(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -156,18 +377,20 @@ func (r *Runner) runHeartbeat(ctx context.Context, interval time.Duration) {
 }
 
 func (r *Runner) logHeartbeat() {
-	r.healthMu.Lock()
-	sourcesTotal := len(r.sourceHealthy)
-	sourcesHealthy := 0
-	for _, ok := range r.sourceHealthy {
-		if ok {
-			sourcesHealthy++
-		}
+	r.activeSourcesMu.RLock()
+	sourcesTotal := r.activeSourceCount
+	r.activeSourcesMu.RUnlock()
+
+	unhealthy := r.health.UnhealthySources()
+	sourcesHealthy := sourcesTotal - len(unhealthy)
+	if sourcesHealthy < 0 {
+		sourcesHealthy = 0
 	}
-	r.healthMu.Unlock()
 
 	status := "healthy"
-	if sourcesTotal > 0 && sourcesHealthy < sourcesTotal {
+	if sourcesTotal == 0 {
+		status = "unhealthy"
+	} else if len(unhealthy) > 0 {
 		status = "degraded"
 	}
 
@@ -176,6 +399,7 @@ func (r *Runner) logHeartbeat() {
 		"uptime", time.Since(r.startedAt).Round(time.Second).String(),
 		"sources_total", sourcesTotal,
 		"sources_healthy", sourcesHealthy,
+		"unhealthy_sources", unhealthy,
 		"events_ingested_total", r.eventsIngested.Load(),
 		"sink_deliveries_ok", r.sinkDeliveriesOK.Load(),
 		"sink_deliveries_failed", r.sinkDeliveriesFailed.Load(),
@@ -186,25 +410,53 @@ func (r *Runner) resolveZones(ctx context.Context) ([]config.ZoneConfig, error) 
 	if len(r.cfg.Cloudflare.Zones) > 0 {
 		return r.cfg.Cloudflare.Zones, nil
 	}
-	discovered, err := r.client.DiscoverZones(ctx)
-	if err != nil {
-		return nil, err
+
+	var lastErr error
+	for attempt := 1; attempt <= defaultDiscoveryAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		discovered, err := r.client.DiscoverZones(ctx)
+		if err == nil {
+			zones := make([]config.ZoneConfig, 0, len(discovered))
+			for _, z := range discovered {
+				zones = append(zones, config.ZoneConfig{ID: z.ID, Name: z.Name})
+				r.logger.Info("discovered cloudflare zone", "zone", z.Name, "zone_id", z.ID, "plan", z.Plan.Name)
+			}
+			return zones, nil
+		}
+		lastErr = err
+		if attempt < defaultDiscoveryAttempts {
+			delay := r.discoveryBaseDelay * time.Duration(1<<(attempt-1))
+			r.logger.Warn("zone discovery attempt failed; retrying",
+				"attempt", attempt,
+				"max_attempts", defaultDiscoveryAttempts,
+				"retry_in", delay.String(),
+				"error", err,
+			)
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return nil, ctx.Err()
+				case <-t.C:
+				}
+			}
+		}
 	}
-	zones := make([]config.ZoneConfig, 0, len(discovered))
-	for _, z := range discovered {
-		zones = append(zones, config.ZoneConfig{ID: z.ID, Name: z.Name})
-		r.logger.Info("discovered cloudflare zone", "zone", z.Name, "zone_id", z.ID, "plan", z.Plan.Name)
-	}
-	return zones, nil
+	return nil, lastErr
 }
 
-func (r *Runner) probeCapabilities(ctx context.Context, zones []config.ZoneConfig) map[string]*cloudflare.ZoneCapabilities {
+func (r *Runner) probeCapabilities(ctx context.Context, zones []config.ZoneConfig) (map[string]*cloudflare.ZoneCapabilities, []string) {
 	caps := make(map[string]*cloudflare.ZoneCapabilities, len(zones))
+	var fallbacks []string
 	for _, z := range zones {
 		c, err := r.client.ProbeZoneCapabilities(ctx, z.ID)
 		if err != nil {
-			r.logger.Warn("zone capabilities probe failed; assuming configured datasets are enabled",
+			r.logger.Warn("zone capabilities probe failed; assuming configured datasets are enabled with 24h fallback bounds",
 				"zone", z.Name, "zone_id", z.ID, "error", err)
+			fallbacks = append(fallbacks, z.Name)
 			continue
 		}
 		caps[z.ID] = c
@@ -217,12 +469,19 @@ func (r *Runner) probeCapabilities(ctx context.Context, zones []config.ZoneConfi
 			"dns_analytics", c.DNSAnalyticsAdaptiveGroups.Enabled,
 		)
 	}
-	return caps
+	return caps, fallbacks
 }
 
 func (r *Runner) buildSources(zones []config.ZoneConfig, caps map[string]*cloudflare.ZoneCapabilities) []sources.Source {
 	sc := r.cfg.Sources
 	var active []sources.Source
+
+	// Assign an in-memory checkpoint store to metric-only sources when checkpoint.type == "loki"
+	// so they never issue 3 sequential Loki range queries for datasets that emit no logs.
+	metricStore := r.store
+	if strings.EqualFold(r.cfg.Checkpoint.Type, "loki") {
+		metricStore = checkpoint.NewMemoryStore()
+	}
 
 	if sc.FirewallEvents.Enabled {
 		eligible := filterZonesByCap(zones, caps, func(c *cloudflare.ZoneCapabilities) bool {
@@ -240,7 +499,7 @@ func (r *Runner) buildSources(zones []config.ZoneConfig, caps map[string]*cloudf
 			return c.HTTPRequestsAdaptiveGroups.Enabled
 		})
 		if len(eligible) > 0 {
-			active = append(active, sources.NewHTTPGroupsSource(r.client, r.store, eligible, sc.HTTPGroups, r.logger))
+			active = append(active, sources.NewHTTPGroupsSource(r.client, metricStore, eligible, sc.HTTPGroups, r.logger))
 		} else {
 			r.logger.Info("skipping http_groups: no eligible zones enabled on plan")
 		}
@@ -251,7 +510,7 @@ func (r *Runner) buildSources(zones []config.ZoneConfig, caps map[string]*cloudf
 			return c.DNSAnalyticsAdaptiveGroups.Enabled
 		})
 		if len(eligible) > 0 {
-			active = append(active, sources.NewDNSAnalyticsSource(r.client, r.store, eligible, sc.DNSAnalytics, r.logger))
+			active = append(active, sources.NewDNSAnalyticsSource(r.client, metricStore, eligible, sc.DNSAnalytics, r.logger))
 		} else {
 			r.logger.Info("skipping dns_analytics: no eligible zones enabled on plan")
 		}
@@ -262,7 +521,7 @@ func (r *Runner) buildSources(zones []config.ZoneConfig, caps map[string]*cloudf
 			return c.HTTPRequests1mGroups.Enabled
 		})
 		if len(eligible) > 0 {
-			active = append(active, sources.NewHTTP1mSource(r.client, r.store, eligible, sc.HTTP1m, caps, r.logger))
+			active = append(active, sources.NewHTTP1mSource(r.client, metricStore, eligible, sc.HTTP1m, caps, r.logger))
 		} else {
 			r.logger.Info("skipping http_1m: dataset disabled on zone plan (requires Pro+)")
 		}
@@ -291,6 +550,17 @@ func (r *Runner) buildSources(zones []config.ZoneConfig, caps map[string]*cloudf
 		}
 	}
 
+	for _, src := range active {
+		if cs, ok := src.(interface {
+			SetCapabilities(map[string]*cloudflare.ZoneCapabilities)
+		}); ok {
+			cs.SetCapabilities(caps)
+		}
+		if ls, ok := src.(interface{ SetLossObserver(sources.LossObserver) }); ok {
+			ls.SetLossObserver(r.recordLossEvent)
+		}
+	}
+
 	return active
 }
 
@@ -309,34 +579,150 @@ func filterZonesByCap(
 	return out
 }
 
+func deterministicStagger(source string, interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	capDur := interval / 4
+	if capDur > maxStartupStagger {
+		capDur = maxStartupStagger
+	}
+	if capDur < time.Millisecond {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(source))
+	return time.Duration(uint64(h.Sum32()) % uint64(capDur))
+}
+
+func computeFetchTimeout(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	minFloor := 20 * time.Second
+	if interval < minFloor {
+		minFloor = interval
+	}
+	budget := interval * 60 / 100
+	if budget < minFloor {
+		budget = minFloor
+	}
+	if budget > maxFetchTimeout {
+		budget = maxFetchTimeout
+	}
+	return budget
+}
+
+func nextPollWait(interval time.Duration, consecutiveFailures int, backoffErr error) time.Duration {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	if backoffErr == nil || consecutiveFailures <= 0 {
+		return interval
+	}
+	var rlErr *httpclient.RateLimitError
+	if errors.As(backoffErr, &rlErr) && rlErr.RetryAfter > 0 {
+		if rlErr.RetryAfter > interval {
+			return rlErr.RetryAfter
+		}
+		return interval
+	}
+
+	shift := consecutiveFailures - 1
+	if shift > 6 {
+		shift = 6
+	}
+	wait := interval * time.Duration(1<<shift)
+
+	if cloudflare.IsAuthOrPlanError(backoffErr) {
+		if wait > maxAuthBackoff {
+			wait = maxAuthBackoff
+		}
+		if wait < interval {
+			wait = interval
+		}
+		return wait
+	}
+
+	capDur := 4 * interval
+	if capDur > maxTransientBackoff {
+		capDur = maxTransientBackoff
+	}
+	if capDur < interval {
+		capDur = interval
+	}
+	if wait > capDur {
+		wait = capDur
+	}
+	return wait
+}
+
 func (r *Runner) runSource(ctx context.Context, src sources.Source) {
 	interval := src.Interval()
 	if interval <= 0 {
 		interval = time.Minute
 	}
-	r.logger.Info("scheduling source", "source", src.Name(), "interval", interval.String())
+	var stagger time.Duration
+	if r.jitterFn != nil {
+		stagger = r.jitterFn(src.Name(), interval)
+	}
+	r.logger.Info("scheduling source", "source", src.Name(), "interval", interval.String(), "stagger", stagger.Round(time.Millisecond).String())
 
-	r.pollOnce(ctx, src)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
+	if stagger > 0 {
+		t := time.NewTimer(stagger)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
-		case <-ticker.C:
-			r.pollOnce(ctx, src)
+		case <-t.C:
+		}
+	}
+
+	consecutiveFailures := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		outcome := r.pollOnce(ctx, src)
+		if outcome.totalDuration > interval {
+			r.recordLossEvent(src.Name(), "poll_overrun", 1)
+		}
+		if outcome.backoffErr == nil {
+			consecutiveFailures = 0
+		} else {
+			consecutiveFailures++
+		}
+		wait := nextPollWait(interval, consecutiveFailures, outcome.backoffErr)
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }
 
-func (r *Runner) pollOnce(ctx context.Context, src sources.Source) {
+type pollOutcome struct {
+	totalDuration time.Duration
+	backoffErr    error
+	errClass      health.ErrorClass
+}
+
+func (r *Runner) pollOnce(ctx context.Context, src sources.Source) pollOutcome {
 	if ctx.Err() != nil {
-		return
+		return pollOutcome{}
 	}
+
+	pollID := fmt.Sprintf("%s-%d", src.Name(), r.pollSeq.Add(1))
+	pollLog := r.logger.With("poll_id", pollID, "source", src.Name())
 	start := time.Now()
-	events, metrics, pollErr := src.Poll(ctx)
+
+	// Phase 1: Bounded fetch context.
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, computeFetchTimeout(src.Interval()))
+	events, metrics, pollErr := src.Poll(fetchCtx)
+	fetchCancel()
 	fetchDur := time.Since(start)
 
 	if len(events) > 0 {
@@ -344,25 +730,35 @@ func (r *Runner) pollOnce(ctx context.Context, src sources.Source) {
 	}
 
 	if pollErr != nil {
-		r.logger.Warn("source fetch failed",
-			"source", src.Name(),
+		attrs := []any{
 			"events_fetched", len(events),
 			"metrics_fetched", len(metrics),
 			"duration_ms", fetchDur.Milliseconds(),
 			"status", "error",
 			"error", pollErr,
-		)
-	} else if len(events) > 0 || len(metrics) > 0 {
-		r.logger.Info("source fetch succeeded",
-			"source", src.Name(),
+		}
+		if cloudflare.IsAuthOrPlanError(pollErr) {
+			if hint := cloudflare.RequiredPermissionHint(src.Name()); hint != "" {
+				attrs = append(attrs, "permission_hint", hint)
+			}
+		}
+		pollLog.Warn("source fetch failed", attrs...)
+	} else if len(events) > 0 {
+		pollLog.Info("source fetch succeeded",
 			"events_fetched", len(events),
 			"metrics_fetched", len(metrics),
 			"duration_ms", fetchDur.Milliseconds(),
 			"status", "ok",
 		)
+	} else if len(metrics) > 0 {
+		pollLog.Debug("source fetch succeeded",
+			"events_fetched", 0,
+			"metrics_fetched", len(metrics),
+			"duration_ms", fetchDur.Milliseconds(),
+			"status", "ok",
+		)
 	} else {
-		r.logger.Debug("source fetch returned no data",
-			"source", src.Name(),
+		pollLog.Debug("source fetch returned no data",
 			"events_fetched", 0,
 			"metrics_fetched", 0,
 			"duration_ms", fetchDur.Milliseconds(),
@@ -370,39 +766,52 @@ func (r *Runner) pollOnce(ctx context.Context, src sources.Source) {
 		)
 	}
 
-	var sinkErrs []error
-	var metricsEmitted bool
+	// Phase 2: Bounded delivery context derived from parent shutdown ctx (45s).
+	var (
+		logRes    sinks.DispatchResult
+		metricRes sinks.DispatchResult
+	)
 	if r.fanout != nil {
+		deliverTimeout := r.deliveryTimeout
+		if deliverTimeout <= 0 {
+			deliverTimeout = defaultDeliveryTimeout
+		}
+		deliverCtx, deliverCancel := context.WithTimeout(ctx, deliverTimeout)
+		deliverCtx = context.WithValue(deliverCtx, pollIDContextKey{}, pollID)
+
 		if len(events) > 0 {
-			if err := r.fanout.WriteLogs(ctx, events); err != nil {
-				sinkErrs = append(sinkErrs, err)
-			}
+			logRes = r.fanout.WriteLogs(deliverCtx, events)
 		}
 		_, isCommitter := src.(sources.Committer)
-		if !(isCommitter && len(sinkErrs) > 0 && hasCounterMetrics(metrics)) {
+		if !(isCommitter && logRes.RequiredErr != nil && hasCounterMetrics(metrics)) {
 			if pollErr == nil {
-				metricsEmitted = true
-				if err := r.fanout.WriteSourceMetrics(ctx, src.Name(), metrics); err != nil {
-					sinkErrs = append(sinkErrs, err)
-				}
+				metricRes = r.fanout.WriteSourceMetrics(deliverCtx, src.Name(), metrics)
 			} else if len(metrics) > 0 {
-				metricsEmitted = true
-				if err := r.fanout.WriteMetrics(ctx, metrics); err != nil {
-					sinkErrs = append(sinkErrs, err)
-				}
+				metricRes = r.fanout.WriteMetrics(deliverCtx, metrics)
 			}
 		}
+		deliverCancel()
 	}
 
+	requiredSinkErr := errors.Join(logRes.RequiredErr, metricRes.RequiredErr)
+
+	// Phase 3: Uncancelled commit context (5s) so commits survive shutdown cancellation after delivery.
 	var commitErr error
 	if c, ok := src.(sources.Committer); ok {
-		if len(sinkErrs) == 0 {
-			if err := c.Commit(ctx); err != nil {
-				commitErr = err
-				r.logger.Warn("failed to commit source state", "source", src.Name(), "error", err)
+		if requiredSinkErr == nil {
+			commitTimeout := r.commitTimeout
+			if commitTimeout <= 0 {
+				commitTimeout = defaultCommitTimeout
+			}
+			commitCtx, commitCancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+			commitErr = c.Commit(commitCtx)
+			commitCancel()
+			r.recordCheckpointOp("set", commitErr)
+			if commitErr != nil {
+				pollLog.Warn("failed to commit source state", "error", commitErr)
 			}
 		} else {
-			if metricsEmitted && len(metrics) > 0 {
+			if metricRes.LocalApplied && len(metrics) > 0 {
 				if hc, ok := src.(sources.MetricHostCommitter); ok {
 					hc.CommitHosts()
 				}
@@ -411,22 +820,58 @@ func (r *Runner) pollOnce(ctx context.Context, src sources.Source) {
 		}
 	}
 
-	var allErrs []error
-	if pollErr != nil {
-		allErrs = append(allErrs, pollErr)
-	}
-	allErrs = append(allErrs, sinkErrs...)
-	if commitErr != nil {
-		allErrs = append(allErrs, commitErr)
-	}
-	totalErr := errors.Join(allErrs...)
-	r.healthMu.Lock()
-	r.sourceHealthy[src.Name()] = (totalErr == nil)
-	r.healthMu.Unlock()
+	errClass := classifyPollError(pollErr, requiredSinkErr, commitErr)
+	cycleOK := pollErr == nil && requiredSinkErr == nil && commitErr == nil
 
-	if r.prom != nil {
-		r.prom.RecordSourcePoll(src.Name(), len(events), time.Since(start), totalErr)
+	r.health.RecordPoll(src.Name(), errClass)
+
+	r.prevErrMu.Lock()
+	wasUnhealthy := r.prevUnhealthy[src.Name()]
+	r.prevUnhealthy[src.Name()] = !cycleOK
+	r.prevErrMu.Unlock()
+	if cycleOK && wasUnhealthy {
+		pollLog.Info("source recovered", "events_fetched", len(events), "metrics_fetched", len(metrics))
 	}
+
+	totalDur := time.Since(start)
+	if r.metrics != nil {
+		r.metrics.RecordSourcePoll(src.Name(), len(events), totalDur, pollErr, cycleOK)
+	}
+
+	var backoffErr error
+	if pollErr != nil {
+		backoffErr = pollErr
+	} else if requiredSinkErr != nil {
+		backoffErr = requiredSinkErr
+	} else if commitErr != nil {
+		backoffErr = commitErr
+	}
+
+	return pollOutcome{
+		totalDuration: totalDur,
+		backoffErr:    backoffErr,
+		errClass:      errClass,
+	}
+}
+
+func classifyPollError(pollErr, requiredSinkErr, commitErr error) health.ErrorClass {
+	if pollErr != nil {
+		var rlErr *httpclient.RateLimitError
+		if errors.As(pollErr, &rlErr) {
+			return health.ErrorRateLimited
+		}
+		if cloudflare.IsAuthOrPlanError(pollErr) {
+			return health.ErrorAuth
+		}
+		return health.ErrorPoll
+	}
+	if requiredSinkErr != nil {
+		return health.ErrorSink
+	}
+	if commitErr != nil {
+		return health.ErrorCheckpoint
+	}
+	return health.ErrorNone
 }
 
 func hasCounterMetrics(samples []model.MetricSample) bool {

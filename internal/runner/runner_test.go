@@ -20,10 +20,21 @@ import (
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/checkpoint"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/cloudflare"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/config"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/health"
+	"github.com/odysseylab-org/cloudflare-telemetry/internal/httpclient"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/model"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/sinks"
 	"github.com/odysseylab-org/cloudflare-telemetry/internal/sources"
 )
+
+func isSourceHealthy(r *Runner, name string) bool {
+	for _, u := range r.health.UnhealthySources() {
+		if u == name {
+			return false
+		}
+	}
+	return true
+}
 
 type capturedLokiPush struct {
 	Streams []struct {
@@ -182,7 +193,7 @@ func TestRunnerEndToEnd(t *testing.T) {
 			// Zones intentionally left empty to exercise auto-discovery.
 		},
 		Sources: config.SourcesConfig{
-			FirewallEvents: config.EventSourceConfig{
+			FirewallEvents: config.FirewallEventsSourceConfig{
 				Enabled:         true,
 				Interval:        time.Hour,
 				InitialLookback: time.Hour,
@@ -219,6 +230,8 @@ func TestRunnerEndToEnd(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	r := New(cfg, client, store, fanout, promSink, logger)
+	r.jitterFn = func(string, time.Duration) time.Duration { return 0 }
+	r.discoveryBaseDelay = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -394,6 +407,8 @@ func TestRunnerObservabilityAndHeartbeat(t *testing.T) {
 	)
 
 	r := New(cfg, client, store, fanout, promSink, logger)
+	r.jitterFn = func(string, time.Duration) time.Duration { return 0 }
+	r.discoveryBaseDelay = 0
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -500,11 +515,11 @@ func newControllableCheckpointStore() *controllableCheckpointStore {
 	return &controllableCheckpointStore{items: make(map[string]time.Time)}
 }
 
-func (s *controllableCheckpointStore) Get(_ context.Context, key string) (time.Time, bool) {
+func (s *controllableCheckpointStore) Get(_ context.Context, key string) (time.Time, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ts, ok := s.items[key]
-	return ts, ok
+	return ts, ok, nil
 }
 
 func (s *controllableCheckpointStore) Set(_ context.Context, key string, ts time.Time) error {
@@ -612,13 +627,14 @@ func TestRunner_TunnelGaugeClearingAndErrorPreservation(t *testing.T) {
 }
 
 func TestRunnerPollOnce_DefersCheckpointAndDedupeOnLogSinkFailure(t *testing.T) {
+	evTime := time.Now().UTC().Add(-30 * time.Second).Format(time.RFC3339)
 	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{"viewer": map[string]any{"zones": []map[string]any{{
 				"firewallEventsAdaptive": []map[string]any{{
 					"action": "block", "clientCountryName": "US", "clientIP": "203.0.113.10",
 					"clientRequestHTTPHost": "app.example.com", "clientRequestHTTPMethodName": "GET",
-					"clientRequestPath": "/admin", "datetime": "2026-04-01T12:00:00Z",
+					"clientRequestPath": "/admin", "datetime": evTime,
 					"rayName": "8A1B2C3D4E5F6789-IAD", "source": "firewallCustom",
 				}},
 			}}}},
@@ -633,21 +649,18 @@ func TestRunnerPollOnce_DefersCheckpointAndDedupeOnLogSinkFailure(t *testing.T) 
 	prom := sinks.NewPrometheusSink(config.PrometheusSinkConfig{Enabled: true})
 	fanout := sinks.NewFanout([]sinks.LogSink{logSink}, []sinks.MetricSink{prom})
 	r := New(cfg, client, store, fanout, prom, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	src := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "example.com"}}, config.EventSourceConfig{
+	src := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "example.com"}}, config.FirewallEventsSourceConfig{
 		Enabled: true, Interval: 2 * time.Minute, InitialLookback: time.Hour, Limit: 100,
 	}, r.logger)
 	ctx := context.Background()
 
-	// Poll 1: logSink fails -> checkpoint must not advance, sourceHealthy=false.
+	// Poll 1: logSink fails -> checkpoint must not advance, source unhealthy.
 	r.pollOnce(ctx, src)
-	if _, ok := store.Get(ctx, "firewall:z1"); ok {
+	if _, ok, _ := store.Get(ctx, "firewall:z1"); ok {
 		t.Fatal("checkpoint firewall:z1 advanced despite logSink failure")
 	}
-	r.healthMu.Lock()
-	healthy1 := r.sourceHealthy[src.Name()]
-	r.healthMu.Unlock()
-	if healthy1 {
-		t.Fatal("expected sourceHealthy=false on logSink failure")
+	if isSourceHealthy(r, src.Name()) {
+		t.Fatal("expected source unhealthy on logSink failure")
 	}
 
 	// Poll 2: logSink recovers -> previously failed event MUST be delivered (not dropped by s.seen).
@@ -656,7 +669,7 @@ func TestRunnerPollOnce_DefersCheckpointAndDedupeOnLogSinkFailure(t *testing.T) 
 	logSink.mu.Unlock()
 	r.pollOnce(ctx, src)
 
-	if _, ok := store.Get(ctx, "firewall:z1"); !ok {
+	if _, ok, _ := store.Get(ctx, "firewall:z1"); !ok {
 		t.Fatal("checkpoint firewall:z1 did not advance after recovery")
 	}
 	logSink.mu.Lock()
@@ -665,11 +678,8 @@ func TestRunnerPollOnce_DefersCheckpointAndDedupeOnLogSinkFailure(t *testing.T) 
 	if evCount2 != 1 {
 		t.Fatalf("expected 1 event delivered on recovery poll, got %d", evCount2)
 	}
-	r.healthMu.Lock()
-	healthy2 := r.sourceHealthy[src.Name()]
-	r.healthMu.Unlock()
-	if !healthy2 {
-		t.Fatal("expected sourceHealthy=true after recovery")
+	if !isSourceHealthy(r, src.Name()) {
+		t.Fatal("expected source healthy after recovery")
 	}
 
 	// Poll 3: committed -> 0 duplicate deliveries.
@@ -712,7 +722,7 @@ func TestRunnerPollOnce_DefersCheckpointOnMetricSinkFailure(t *testing.T) {
 
 	// Poll 1: metricSink fails -> checkpoint must not advance.
 	r.pollOnce(ctx, src)
-	if _, ok := store.Get(ctx, "http_groups:z1"); ok {
+	if _, ok, _ := store.Get(ctx, "http_groups:z1"); ok {
 		t.Fatal("checkpoint http_groups:z1 advanced despite metricSink failure")
 	}
 
@@ -722,7 +732,7 @@ func TestRunnerPollOnce_DefersCheckpointOnMetricSinkFailure(t *testing.T) {
 	mSink.mu.Unlock()
 	r.pollOnce(ctx, src)
 
-	if _, ok := store.Get(ctx, "http_groups:z1"); !ok {
+	if _, ok, _ := store.Get(ctx, "http_groups:z1"); !ok {
 		t.Fatal("checkpoint http_groups:z1 did not advance after recovery")
 	}
 	mSink.mu.Lock()
@@ -778,11 +788,11 @@ func TestRunnerPollOnce_DefersMixedSourceOnPartialSinkFailure(t *testing.T) {
 	ctx := context.Background()
 
 	// Case A: FirewallEvents with WriteLogs ok and WriteMetrics failing -> neither checkpoint nor s.seen advances.
-	fw := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "example.com"}}, config.EventSourceConfig{
+	fw := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "example.com"}}, config.FirewallEventsSourceConfig{
 		Enabled: true, Interval: 2 * time.Minute, InitialLookback: time.Hour, Limit: 100,
 	}, r.logger)
 	r.pollOnce(ctx, fw)
-	if _, ok := store.Get(ctx, "firewall:z1"); ok {
+	if _, ok, _ := store.Get(ctx, "firewall:z1"); ok {
 		t.Fatal("firewall:z1 checkpoint advanced despite metric sink failure")
 	}
 
@@ -790,7 +800,7 @@ func TestRunnerPollOnce_DefersMixedSourceOnPartialSinkFailure(t *testing.T) {
 	mSink.err = nil
 	mSink.mu.Unlock()
 	r.pollOnce(ctx, fw)
-	if _, ok := store.Get(ctx, "firewall:z1"); !ok {
+	if _, ok, _ := store.Get(ctx, "firewall:z1"); !ok {
 		t.Fatal("firewall:z1 checkpoint should advance after metric sink recovery")
 	}
 
@@ -842,14 +852,15 @@ func TestRunnerPollOnce_CommitErrorMarksSourceUnhealthy(t *testing.T) {
 	}, r.logger)
 
 	r.pollOnce(context.Background(), src)
-	r.healthMu.Lock()
-	healthy := r.sourceHealthy[src.Name()]
-	r.healthMu.Unlock()
-	if healthy {
-		t.Fatal("expected sourceHealthy=false when Commit returns store.Set error")
+	if isSourceHealthy(r, src.Name()) {
+		t.Fatal("expected source unhealthy when Commit returns store.Set error")
 	}
-	if rendered := prom.Render(); !strings.Contains(rendered, `cloudflare_telemetry_poll_errors_total{source="http_groups"} 1`) {
-		t.Fatalf("expected poll_errors_total=1 on Commit error, got:\n%s", rendered)
+	rendered := prom.Render()
+	if !strings.Contains(rendered, `cloudflare_telemetry_poll_errors_total{source="http_groups"} 0`) {
+		t.Fatalf("expected poll_errors_total=0 on Commit error (poll succeeded), got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, `cloudflare_telemetry_checkpoint_operations_total{op="set",status="error"} 1`) {
+		t.Fatalf("expected checkpoint_operations_total{op=set,status=error}=1 on Commit error, got:\n%s", rendered)
 	}
 }
 
@@ -886,6 +897,7 @@ func parsePromHostCounts(rendered, metricName string) (map[string]float64, float
 
 func TestRunner_LokiOutagePreservesFirewallHostCardinalityCap(t *testing.T) {
 	var pollIdx atomic.Int32
+	evTime := time.Now().UTC().Add(-30 * time.Second).Format(time.RFC3339)
 	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		idx := pollIdx.Add(1)
 		mkRow := func(ray, host string) map[string]any {
@@ -897,7 +909,7 @@ func TestRunner_LokiOutagePreservesFirewallHostCardinalityCap(t *testing.T) {
 				"clientRequestHTTPHost":       host,
 				"clientRequestHTTPMethodName": "GET",
 				"clientRequestPath":           "/login",
-				"datetime":                    "2026-04-01T12:00:00Z",
+				"datetime":                    evTime,
 				"rayName":                     ray,
 				"ruleId":                      "r1",
 				"source":                      "firewallCustom",
@@ -942,7 +954,7 @@ func TestRunner_LokiOutagePreservesFirewallHostCardinalityCap(t *testing.T) {
 	prom := sinks.NewPrometheusSink(config.PrometheusSinkConfig{Enabled: true})
 	fanout := sinks.NewFanout([]sinks.LogSink{logSink}, []sinks.MetricSink{prom})
 	r := New(cfg, client, store, fanout, prom, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	src := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "odysseylab.org"}}, config.EventSourceConfig{
+	src := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "odysseylab.org"}}, config.FirewallEventsSourceConfig{
 		Enabled: true, Interval: 2 * time.Minute, InitialLookback: time.Hour, Limit: 100, MaxHosts: 5,
 	}, r.logger)
 	ctx := context.Background()
@@ -950,7 +962,7 @@ func TestRunner_LokiOutagePreservesFirewallHostCardinalityCap(t *testing.T) {
 	// 10 polls during Loki outage with 5 fresh hosts per poll (50 distinct hosts total).
 	for i := 1; i <= 10; i++ {
 		r.pollOnce(ctx, src)
-		if _, ok := store.Get(ctx, "firewall:z1"); ok {
+		if _, ok, _ := store.Get(ctx, "firewall:z1"); ok {
 			t.Fatalf("Poll %d: checkpoint advanced despite Loki failure", i)
 		}
 		byHost, total := parsePromHostCounts(prom.Render(), "cloudflare_zone_waf_events_total")
@@ -965,7 +977,7 @@ func TestRunner_LokiOutagePreservesFirewallHostCardinalityCap(t *testing.T) {
 	logSink.mu.Unlock()
 	r.pollOnce(ctx, src)
 
-	if _, ok := store.Get(ctx, "firewall:z1"); !ok {
+	if _, ok, _ := store.Get(ctx, "firewall:z1"); !ok {
 		t.Fatal("expected checkpoint firewall:z1 to advance after Loki recovery")
 	}
 	byHost, total := parsePromHostCounts(prom.Render(), "cloudflare_zone_waf_events_total")
@@ -1037,29 +1049,29 @@ func TestRunner_PartialMetricSinkFailurePreservesHostCardinalityCap(t *testing.T
 		}, r.logger)
 		ctx := context.Background()
 
-		// 5 polls where Prometheus succeeds and OTLP fails, each returning 4 distinct hosts.
+		// 5 polls where required OTLP fails: Prometheus counters MUST NOT increment (no double-counting!).
 		for i := 1; i <= 5; i++ {
 			r.pollOnce(ctx, src)
-			if _, ok := store.Get(ctx, "http_groups:z1"); ok {
+			if _, ok, _ := store.Get(ctx, "http_groups:z1"); ok {
 				t.Fatalf("Poll %d: checkpoint advanced despite OTLP failure", i)
 			}
-			byHost, _ := parsePromHostCounts(prom.Render(), "cloudflare_zone_requests_total")
-			if len(byHost) > 4 {
-				t.Fatalf("Poll %d: cardinality cap exceeded on PrometheusSink: got %d series (%v), want <= 4", i, len(byHost), byHost)
+			byHost, total := parsePromHostCounts(prom.Render(), "cloudflare_zone_requests_total")
+			if len(byHost) != 0 || total != 0 {
+				t.Fatalf("Poll %d: expected 0 Prometheus counter series while required OTLP failed, got %v (total=%v)", i, byHost, total)
 			}
 		}
 
-		// Recovery poll: OTLP succeeds -> checkpoint advances, series count still <= 4.
+		// Recovery poll: OTLP succeeds -> checkpoint advances, series count <= 4 (MaxHosts=3 + _other_).
 		badMetricSink.mu.Lock()
 		badMetricSink.err = nil
 		badMetricSink.mu.Unlock()
 		r.pollOnce(ctx, src)
-		if _, ok := store.Get(ctx, "http_groups:z1"); !ok {
+		if _, ok, _ := store.Get(ctx, "http_groups:z1"); !ok {
 			t.Fatal("expected checkpoint http_groups:z1 to advance on recovery")
 		}
-		byHost, _ := parsePromHostCounts(prom.Render(), "cloudflare_zone_requests_total")
-		if len(byHost) > 4 {
-			t.Fatalf("post-recovery cardinality cap exceeded: got %d series (%v), want <= 4", len(byHost), byHost)
+		byHost, total := parsePromHostCounts(prom.Render(), "cloudflare_zone_requests_total")
+		if len(byHost) > 4 || total != 30 {
+			t.Fatalf("post-recovery unexpected counts: series=%d total=%v (%v)", len(byHost), total, byHost)
 		}
 	})
 
@@ -1097,19 +1109,19 @@ func TestRunner_PartialMetricSinkFailurePreservesHostCardinalityCap(t *testing.T
 		prom := sinks.NewPrometheusSink(config.PrometheusSinkConfig{Enabled: true})
 		fanout := sinks.NewFanout([]sinks.LogSink{logSink}, []sinks.MetricSink{prom, badMetricSink})
 		r := New(cfg, client, store, fanout, prom, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		src := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "odysseylab.org"}}, config.EventSourceConfig{
+		src := sources.NewFirewallEventsSource(client, store, []config.ZoneConfig{{ID: "z1", Name: "odysseylab.org"}}, config.FirewallEventsSourceConfig{
 			Enabled: true, Interval: 2 * time.Minute, InitialLookback: time.Hour, Limit: 100, MaxHosts: 3,
 		}, r.logger)
 		ctx := context.Background()
 
 		for i := 1; i <= 4; i++ {
 			r.pollOnce(ctx, src)
-			if _, ok := store.Get(ctx, "firewall:z1"); ok {
+			if _, ok, _ := store.Get(ctx, "firewall:z1"); ok {
 				t.Fatalf("Poll %d: checkpoint advanced despite OTLP failure", i)
 			}
-			byHost, _ := parsePromHostCounts(prom.Render(), "cloudflare_zone_waf_events_total")
-			if len(byHost) > 4 {
-				t.Fatalf("Poll %d: WAF cardinality cap exceeded on PrometheusSink: got %d series (%v), want <= 4", i, len(byHost), byHost)
+			byHost, total := parsePromHostCounts(prom.Render(), "cloudflare_zone_waf_events_total")
+			if len(byHost) != 0 || total != 0 {
+				t.Fatalf("Poll %d: expected 0 WAF counter series while required OTLP failed, got %v", i, byHost)
 			}
 		}
 
@@ -1117,12 +1129,12 @@ func TestRunner_PartialMetricSinkFailurePreservesHostCardinalityCap(t *testing.T
 		badMetricSink.err = nil
 		badMetricSink.mu.Unlock()
 		r.pollOnce(ctx, src)
-		if _, ok := store.Get(ctx, "firewall:z1"); !ok {
+		if _, ok, _ := store.Get(ctx, "firewall:z1"); !ok {
 			t.Fatal("expected checkpoint firewall:z1 to advance on recovery")
 		}
-		byHost, _ := parsePromHostCounts(prom.Render(), "cloudflare_zone_waf_events_total")
-		if len(byHost) > 4 {
-			t.Fatalf("post-recovery WAF cardinality cap exceeded: got %d series (%v), want <= 4", len(byHost), byHost)
+		byHost, total := parsePromHostCounts(prom.Render(), "cloudflare_zone_waf_events_total")
+		if len(byHost) > 4 || total != 4 {
+			t.Fatalf("post-recovery WAF unexpected counts: series=%d total=%v (%v)", len(byHost), total, byHost)
 		}
 	})
 }
@@ -1184,11 +1196,8 @@ func TestRunner_TunnelStatusUpdatesGaugesOnLogSinkFailure(t *testing.T) {
 	logSink.mu.Unlock()
 
 	r.pollOnce(ctx, src)
-	r.healthMu.Lock()
-	healthy2 := r.sourceHealthy[src.Name()]
-	r.healthMu.Unlock()
-	if healthy2 {
-		t.Fatal("expected sourceHealthy=false when WriteLogs fails")
+	if isSourceHealthy(r, src.Name()) {
+		t.Fatal("expected source unhealthy when WriteLogs fails")
 	}
 	out2 := prom.Render()
 	if !strings.Contains(out2, `cloudflare_tunnel_up{account="acc-1",tunnel_name="hurricane"} 0`) {
@@ -1214,11 +1223,8 @@ func TestRunner_TunnelStatusUpdatesGaugesOnLogSinkFailure(t *testing.T) {
 	if evCount != 1 || firstEv.Severity != "warn" || !strings.Contains(firstEv.Message, "healthy->degraded") {
 		t.Fatalf("expected replayed healthy->degraded warn event on recovery, got count=%d ev=%+v", evCount, firstEv)
 	}
-	r.healthMu.Lock()
-	healthy3 := r.sourceHealthy[src.Name()]
-	r.healthMu.Unlock()
-	if !healthy3 {
-		t.Fatal("expected sourceHealthy=true after recovery")
+	if !isSourceHealthy(r, src.Name()) {
+		t.Fatal("expected source healthy after recovery")
 	}
 
 	// Poll 4: unchanged degraded -> no duplicate alert.
@@ -1229,4 +1235,433 @@ func TestRunner_TunnelStatusUpdatesGaugesOnLogSinkFailure(t *testing.T) {
 	if evCount4 != 1 {
 		t.Fatalf("expected no duplicate alert on Poll 4, got %d total events", evCount4)
 	}
+}
+
+func TestRunner_TypedNilMetricsGuardAndStartupDiscovery(t *testing.T) {
+	t.Run("typed-nil PrometheusSink does not panic", func(t *testing.T) {
+		var nilProm *sinks.PrometheusSink
+		cfg := &config.Config{
+			Cloudflare: config.CloudflareConfig{APIToken: "tok", AccountID: "acc-1"},
+		}
+		r := New(cfg, nil, checkpoint.NewMemoryStore(), sinks.NewFanout(nil, nil), nilProm, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if r.metrics != nil {
+			t.Fatalf("expected r.metrics == nil for typed-nil *PrometheusSink")
+		}
+		r.recordCheckpointOp("set", nil)
+		r.recordLossEvent("firewall_events", "truncated", 1)
+	})
+
+	t.Run("account-only config skips DiscoverZones", func(t *testing.T) {
+		var zoneHits atomic.Int32
+		cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/zones" {
+				zoneHits.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": []any{}})
+		}))
+		defer cfSrv.Close()
+
+		cfg := &config.Config{
+			Cloudflare: config.CloudflareConfig{APIToken: "tok", AccountID: "acc-1", BaseURL: cfSrv.URL, Timeout: 5 * time.Second},
+			Sources: config.SourcesConfig{
+				TunnelStatus: config.IntervalSourceConfig{Enabled: true, Interval: time.Hour},
+			},
+		}
+		client := cloudflare.NewClient(cfSrv.URL, "tok", 5*time.Second)
+		r := New(cfg, client, checkpoint.NewMemoryStore(), sinks.NewFanout(nil, nil), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		r.jitterFn = func(string, time.Duration) time.Duration { return 0 }
+		r.discoveryBaseDelay = 0
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		if err := r.Run(ctx); err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if zoneHits.Load() != 0 {
+			t.Fatalf("expected 0 /zones calls for account-only config, got %d", zoneHits.Load())
+		}
+	})
+
+	t.Run("zone discovery failure sets PhaseDiscoveryFailed and fails fast", func(t *testing.T) {
+		var attempts atomic.Int32
+		cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden"))
+		}))
+		defer cfSrv.Close()
+
+		cfg := &config.Config{
+			Cloudflare: config.CloudflareConfig{APIToken: "tok", BaseURL: cfSrv.URL, Timeout: 2 * time.Second},
+			Sources: config.SourcesConfig{
+				FirewallEvents: config.FirewallEventsSourceConfig{Enabled: true, Interval: 2 * time.Minute, Limit: 100},
+			},
+		}
+		tracker := health.NewTracker()
+		r := New(cfg, cloudflare.NewClient(cfSrv.URL, "tok", 2*time.Second), checkpoint.NewMemoryStore(), nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		r.SetHealthReporter(tracker)
+		r.discoveryBaseDelay = 0
+
+		err := r.Run(context.Background())
+		if err == nil {
+			t.Fatal("expected Run error when zone discovery fails")
+		}
+		if attempts.Load() != defaultDiscoveryAttempts {
+			t.Errorf("discovery attempts = %d, want %d", attempts.Load(), defaultDiscoveryAttempts)
+		}
+		if snap := tracker.Snapshot(time.Now()); snap.Phase != health.PhaseDiscoveryFailed {
+			t.Errorf("tracker phase = %q, want %q", snap.Phase, health.PhaseDiscoveryFailed)
+		}
+	})
+
+	t.Run("nextPollWait and classifyPollError", func(t *testing.T) {
+		if got := nextPollWait(time.Minute, 1, &httpclient.RateLimitError{StatusCode: 429, RetryAfter: 90 * time.Second}); got != 90*time.Second {
+			t.Errorf("rate limit wait = %v, want 90s", got)
+		}
+		if got := nextPollWait(time.Minute, 5, &cloudflare.APIError{StatusCode: 403}); got != maxAuthBackoff {
+			t.Errorf("auth max backoff = %v, want %v", got, maxAuthBackoff)
+		}
+		if got := nextPollWait(time.Minute, 5, errors.New("503")); got != 4*time.Minute {
+			t.Errorf("transient max backoff = %v, want 4m", got)
+		}
+		if got := classifyPollError(&httpclient.RateLimitError{StatusCode: 429}, nil, nil); got != health.ErrorRateLimited {
+			t.Errorf("classify rate limit = %q", got)
+		}
+		if got := classifyPollError(&cloudflare.APIError{StatusCode: 401}, nil, nil); got != health.ErrorAuth {
+			t.Errorf("classify auth = %q", got)
+		}
+		if got := classifyPollError(nil, errors.New("sink"), nil); got != health.ErrorSink {
+			t.Errorf("classify sink = %q", got)
+		}
+		if got := classifyPollError(nil, nil, errors.New("ckpt")); got != health.ErrorCheckpoint {
+			t.Errorf("classify checkpoint = %q", got)
+		}
+	})
+}
+
+func TestRunnerRun_NilMetricsWithHealthServerTransitions(t *testing.T) {
+	queryHealthEndpoint := func(t *testing.T, client *http.Client, baseURL, path string) (int, health.HealthEnvelope) {
+		t.Helper()
+		resp, err := client.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var env health.HealthEnvelope
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s JSON: %v", path, err)
+		}
+		return resp.StatusCode, env
+	}
+
+	startHealthServer := func(t *testing.T, tracker *health.Tracker) (string, func()) {
+		t.Helper()
+		srv := health.NewServer("127.0.0.1:0", tracker)
+		hCtx, hCancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Start(hCtx)
+		}()
+
+		var addr string
+		for range 100 {
+			addr = srv.Addr()
+			if addr != "" && addr != "127.0.0.1:0" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if addr == "" || addr == "127.0.0.1:0" {
+			hCancel()
+			t.Fatal("health.Server did not bind ephemeral port")
+		}
+		stop := func() {
+			hCancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("health.Server.Start returned error: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("timed out waiting for health.Server shutdown")
+			}
+		}
+		return "http://" + addr, stop
+	}
+
+	t.Run("untyped nil MetricsRecorder transitions starting to running and ready", func(t *testing.T) {
+		var (
+			pollEnteredOnce sync.Once
+			pollEntered     = make(chan struct{})
+			allowPoll       = make(chan struct{})
+			lokiHits        atomic.Int32
+		)
+
+		cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/zones":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": true,
+					"result": []map[string]any{{
+						"id":   "z-nil-1",
+						"name": "example.com",
+						"plan": map[string]any{"name": "Free Website"},
+					}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+				var req struct {
+					Query string `json:"query"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				switch {
+				case strings.Contains(req.Query, "settings"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{"viewer": map[string]any{"zones": []map[string]any{{
+							"settings": map[string]any{
+								"firewallEventsAdaptive":     map[string]any{"enabled": true},
+								"httpRequestsAdaptiveGroups": map[string]any{"enabled": false},
+								"httpRequests1mGroups":       map[string]any{"enabled": false},
+								"dnsAnalyticsAdaptiveGroups": map[string]any{"enabled": false},
+							},
+						}}}},
+					})
+				case strings.Contains(req.Query, "firewallEventsAdaptive"):
+					pollEnteredOnce.Do(func() { close(pollEntered) })
+					<-allowPoll
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{"viewer": map[string]any{"zones": []map[string]any{{
+							"firewallEventsAdaptive": []map[string]any{{
+								"action":                      "block",
+								"clientCountryName":           "US",
+								"clientIP":                    "203.0.113.10",
+								"clientRequestHTTPHost":       "app.example.com",
+								"clientRequestHTTPMethodName": "GET",
+								"clientRequestPath":           "/login",
+								"datetime":                    time.Now().UTC().Add(-30 * time.Second).Format(time.RFC3339),
+								"rayName":                     "1122334455667788-IAD",
+								"source":                      "firewallCustom",
+							}},
+						}}}},
+					})
+				default:
+					http.Error(w, "unexpected graphql query", http.StatusBadRequest)
+				}
+			default:
+				http.Error(w, "not found", http.StatusNotFound)
+			}
+		}))
+		defer cfSrv.Close()
+
+		lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lokiHits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer lokiSrv.Close()
+
+		tracker := health.NewTracker()
+		healthURL, stopHealth := startHealthServer(t, tracker)
+		defer stopHealth()
+		probeClient := httpclient.NewLoopbackClient(2 * time.Second)
+
+		// Before Runner.Run starts: /healthz -> 200 starting, /readyz -> 503 starting.
+		hCode, hEnv := queryHealthEndpoint(t, probeClient, healthURL, "/healthz")
+		rCode, rEnv := queryHealthEndpoint(t, probeClient, healthURL, "/readyz")
+		if hCode != http.StatusOK || hEnv.Phase != health.PhaseStarting || hEnv.Status != "starting" {
+			t.Fatalf("initial /healthz = (%d, %+v), want (200, starting)", hCode, hEnv)
+		}
+		if rCode != http.StatusServiceUnavailable || rEnv.Phase != health.PhaseStarting || rEnv.Status != "starting" {
+			t.Fatalf("initial /readyz = (%d, %+v), want (503, starting)", rCode, rEnv)
+		}
+
+		cfg := &config.Config{
+			Cloudflare: config.CloudflareConfig{
+				APIToken: "tok",
+				BaseURL:  cfSrv.URL,
+				Timeout:  5 * time.Second,
+			},
+			Sources: config.SourcesConfig{
+				FirewallEvents: config.FirewallEventsSourceConfig{
+					Enabled:         true,
+					Interval:        time.Hour,
+					InitialLookback: time.Hour,
+					Limit:           100,
+				},
+			},
+			Logging: config.LoggingConfig{
+				Level:             "info",
+				Format:            "json",
+				HeartbeatInterval: 25 * time.Millisecond,
+			},
+		}
+
+		lokiSink := sinks.NewLokiSink(config.LokiSinkConfig{Enabled: true, Endpoint: lokiSrv.URL}, lokiSrv.Client())
+		fanout := sinks.NewFanout([]sinks.LogSink{lokiSink}, nil)
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+		// PrometheusSink disabled: pass untyped nil MetricsRecorder.
+		r := New(cfg, cloudflare.NewClient(cfSrv.URL, "tok", 5*time.Second), checkpoint.NewMemoryStore(), fanout, nil, logger)
+		r.SetHealthReporter(tracker)
+		r.jitterFn = func(string, time.Duration) time.Duration { return 0 }
+		r.discoveryBaseDelay = 0
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		defer runCancel()
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- r.Run(runCtx)
+		}()
+
+		// Wait until discovery/registration finishes and first poll begins (PhaseRunning, awaiting_first_poll).
+		select {
+		case <-pollEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first poll to start")
+		}
+
+		hCode, hEnv = queryHealthEndpoint(t, probeClient, healthURL, "/healthz")
+		rCode, rEnv = queryHealthEndpoint(t, probeClient, healthURL, "/readyz")
+		if hCode != http.StatusOK || hEnv.Phase != health.PhaseRunning || hEnv.Status != "ok" {
+			t.Fatalf("pre-first-poll /healthz = (%d, %+v), want (200, running/ok)", hCode, hEnv)
+		}
+		if rCode != http.StatusServiceUnavailable || rEnv.Phase != health.PhaseRunning || rEnv.Reason != "awaiting_first_poll" {
+			t.Fatalf("pre-first-poll /readyz = (%d, %+v), want (503, awaiting_first_poll)", rCode, rEnv)
+		}
+
+		// Unblock poll and wait for /readyz to transition to 200 OK.
+		close(allowPoll)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			rCode, rEnv = queryHealthEndpoint(t, probeClient, healthURL, "/readyz")
+			if rCode == http.StatusOK && rEnv.Status == "ok" && lokiHits.Load() >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for /readyz 200 OK; last=(%d, %+v) lokiHits=%d", rCode, rEnv, lokiHits.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		hCode, hEnv = queryHealthEndpoint(t, probeClient, healthURL, "/healthz")
+		if hCode != http.StatusOK || hEnv.Status != "ok" || hEnv.Sources["firewall_events"].Status != "ok" {
+			t.Fatalf("post-poll /healthz = (%d, %+v), want (200, ok)", hCode, hEnv)
+		}
+		if rEnv.Sources["firewall_events"].Successes < 1 {
+			t.Fatalf("expected firewall_events successes >= 1, got %+v", rEnv.Sources["firewall_events"])
+		}
+
+		runCancel()
+		select {
+		case err := <-runErrCh:
+			if err != nil {
+				t.Fatalf("Runner.Run returned error on shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Runner.Run shutdown")
+		}
+	})
+
+	t.Run("typed-nil PrometheusSink transitions degraded and recovers cleanly", func(t *testing.T) {
+		var allowRecover atomic.Bool
+		cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/accounts/acc-1/cfd_tunnel" {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			if !allowRecover.Load() {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":1000,"message":"temporary bad request"}]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": []map[string]any{{
+					"id":          "tun-1",
+					"name":        "hurricane",
+					"status":      "healthy",
+					"connections": []map[string]any{{"id": "c1", "colo_name": "IAD", "client_version": "2026.2.0"}},
+				}},
+			})
+		}))
+		defer cfSrv.Close()
+
+		tracker := health.NewTracker()
+		healthURL, stopHealth := startHealthServer(t, tracker)
+		defer stopHealth()
+		probeClient := httpclient.NewLoopbackClient(2 * time.Second)
+
+		cfg := &config.Config{
+			Cloudflare: config.CloudflareConfig{
+				APIToken:  "tok",
+				AccountID: "acc-1",
+				BaseURL:   cfSrv.URL,
+				Timeout:   2 * time.Second,
+			},
+			Sources: config.SourcesConfig{
+				TunnelStatus: config.IntervalSourceConfig{
+					Enabled:  true,
+					Interval: 25 * time.Millisecond,
+				},
+			},
+		}
+
+		var nilProm *sinks.PrometheusSink
+		fanout := sinks.NewFanout([]sinks.LogSink{&mockLogSink{name: "noop-log"}}, nil)
+		r := New(cfg, cloudflare.NewClient(cfSrv.URL, "tok", 2*time.Second), checkpoint.NewMemoryStore(), fanout, nilProm, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		r.SetHealthReporter(tracker)
+		r.jitterFn = func(string, time.Duration) time.Duration { return 0 }
+
+		runCtx, runCancel := context.WithCancel(context.Background())
+		defer runCancel()
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- r.Run(runCtx)
+		}()
+
+		// Wait for poll failure: /healthz stays 200 ("degraded"), /readyz transitions to 503 ("unhealthy").
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			hCode, hEnv := queryHealthEndpoint(t, probeClient, healthURL, "/healthz")
+			rCode, rEnv := queryHealthEndpoint(t, probeClient, healthURL, "/readyz")
+			if hCode == http.StatusOK && hEnv.Status == "degraded" &&
+				rCode == http.StatusServiceUnavailable && rEnv.Status == "unhealthy" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for degraded /healthz and 503 /readyz; healthz=(%d,%+v) readyz=(%d,%+v)", hCode, hEnv, rCode, rEnv)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// Allow Cloudflare endpoint to succeed and verify /healthz + /readyz both recover to 200 OK.
+		allowRecover.Store(true)
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			hCode, hEnv := queryHealthEndpoint(t, probeClient, healthURL, "/healthz")
+			rCode, rEnv := queryHealthEndpoint(t, probeClient, healthURL, "/readyz")
+			if hCode == http.StatusOK && hEnv.Status == "ok" &&
+				rCode == http.StatusOK && rEnv.Status == "ok" &&
+				rEnv.Sources["tunnel_status"].Status == "ok" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for recovery; healthz=(%d,%+v) readyz=(%d,%+v)", hCode, hEnv, rCode, rEnv)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		runCancel()
+		select {
+		case err := <-runErrCh:
+			if err != nil {
+				t.Fatalf("Runner.Run returned error on shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Runner.Run shutdown")
+		}
+	})
 }
