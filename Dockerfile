@@ -10,8 +10,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 COPY . .
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=dev
 
 RUN --mount=type=cache,target=/go/pkg/mod \

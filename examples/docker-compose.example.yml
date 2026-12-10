@@ -1,6 +1,6 @@
 services:
   cloudflare-telemetry:
-    image: ghcr.io/odysseylab-org/cloudflare-telemetry:v0.3.0
+    image: ghcr.io/odysseylab-org/cloudflare-telemetry:v0.3.1
     container_name: cloudflare-telemetry
     restart: unless-stopped
     command:
